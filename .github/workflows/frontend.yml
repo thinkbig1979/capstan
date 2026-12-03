@@ -138,6 +138,14 @@ jobs:
       - name: ci-tested-tree tests
         run: node --test scripts/ci-tested-tree.test.mjs
 
+      # Tests for the test-scope and deploy-e2e scripts (agent-os-w1bg). Here,
+      # not in Docs CI, because they need Node >= 18 (node --test) and that
+      # job has no Node setup. checkout is depth 1, so the PR replay tests
+      # report SKIP (commit absent); the unit tests and mutant-pinned branches
+      # still run. check-deploy-e2e.test.sh needs jq and exits 2 without it.
+      - name: test-scope and deploy-e2e tests
+        run: node --test scripts/test-scope.test.mjs && bash scripts/check-deploy-e2e.test.sh
+
   # Advisory dead-code / unused-dependency gate (agent-os-237). Deliberately a
   # SEPARATE job from "Lint, test, and build" above: that job is a required
   # status check, and knip findings should flag — not block — a merge. This job
