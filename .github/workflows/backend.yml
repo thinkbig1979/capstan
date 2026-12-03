@@ -60,9 +60,66 @@ on:
   # Allow manual one-off runs from the Actions tab.
   workflow_dispatch:
 
+# A newer push to a PR cancels that PR's older run. Every other event (push to
+# main, dispatch) gets a group of its own run id, so a main run is never
+# cancelled and never queued behind another (capacity-rules §7.1; a ref-keyed
+# group with cancel-in-progress false would still cancel a PENDING main run
+# when a third one arrives). agent-os-l5yo.
+concurrency:
+  group: backend-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # Main re-run plan (agent-os-l5yo, capacity-rules §7.1). A PR run tests the
+  # merge ref, and when the squash commit that lands on main has the SAME TREE
+  # the push run would re-test identical content. `record` below writes that
+  # tree as a commit status once every test job here passed; this job compares
+  # it with the pushed commit's tree (scripts/ci-tested-tree.mjs) and says skip
+  # only when they match. Fails open: any doubt, and any lockfile change, runs
+  # the jobs. Runs on push to the default branch only; schedules, dispatches
+  # and PRs never skip.
+  #
+  # Every test job below needs this one with the guard
+  # `!cancelled() && needs.plan.outputs.skip != 'true'`, never a bare
+  # success(): on a PR this job is skipped, success() would then skip the test
+  # jobs, and branch protection counts a skipped required check as passing.
+  # scripts/ci-tested-tree.test.mjs asserts that wiring.
+  #
+  # GitHub-hosted: the repo is public, so it costs no minutes, and a small job
+  # does not wait in the self-hosted queue.
+  plan:
+    name: Main re-run plan
+    if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Skip main if a PR already tested this tree
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: node scripts/ci-tested-tree.mjs plan --contexts tested-tree/backend --lockfiles frontend/pnpm-lock.yaml,pnpm-lock.yaml,backend/go.sum,backend/tools/geterrors/go.sum
+
   unit:
     name: Build, vet, and unit tests
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' }}
     # Runner: self-hosted by default, EXCEPT for pull requests from forks.
     # This repo is public with forking enabled, so a fork PR running on our own
     # hardware would be arbitrary code execution on the runner host. Falling
@@ -287,6 +344,8 @@ jobs:
   # nightly and learn about a race up to a day after the commit that caused it.
   race:
     name: Race detector
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' }}
     # Runner: self-hosted by default, EXCEPT for pull requests from forks.
     # This repo is public with forking enabled, so a fork PR running on our own
     # hardware would be arbitrary code execution on the runner host. Falling
@@ -332,6 +391,8 @@ jobs:
   # deliberately not added to integration.yml (see the file header).
   lint:
     name: Lint (golangci-lint)
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' }}
     # Runner: self-hosted by default, EXCEPT for pull requests from forks.
     # This repo is public with forking enabled, so a fork PR running on our own
     # hardware would be arbitrary code execution on the runner host. Falling
@@ -403,3 +464,39 @@ jobs:
           version: v2.14.0
           working-directory: backend
           skip-cache: true
+
+  # Records the tree this PR run tested (agent-os-l5yo) once EVERY job `plan`
+  # gates is green: a cancelled, skipped or failed run never vouches for a
+  # tree. Its own job, so the statuses:write token stays out of the test jobs.
+  # record itself runs the PR's own copy of the script with that token, which
+  # is no escalation: a same-repo PR author already has write access, and fork
+  # PRs are excluded (their token cannot write a status anyway). Non-fatal: if
+  # it cannot write, main just runs.
+  record:
+    name: Record tested tree
+    needs: [unit, race, lint]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.unit.result == 'success' && needs.race.result == 'success' && needs.lint.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      # The status context name is read by plan above and, later, by the merge
+      # script's tested-base check: keep it stable.
+      - name: Record the tested tree
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/ci-tested-tree.mjs record --context tested-tree/backend

@@ -20,10 +20,12 @@ permissions:
   issues: write
   statuses: write
 
-# Cancels any in-flight scan for the same PR (or branch, on push) the moment a new commit arrives, so reviewers only ever see the latest run.
+# Cancels any in-flight scan for the same PR the moment a new commit arrives, so reviewers only ever see the latest run.
+# A push to main gets a group of its own run id and is never cancelled (capacity-rules §7.1: never cancel main pushes;
+# the old ref-keyed group with cancel-in-progress true let a second main push cancel the first, agent-os-l5yo).
 concurrency:
-  group: react-doctor-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: react-doctor-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   react-doctor:

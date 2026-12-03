@@ -18,9 +18,52 @@ on:
     branches:
       - main
 
+# A newer push to a PR cancels that PR's older run; a push to main or a
+# dispatch gets a group of its own run id, so it is never cancelled or queued
+# (capacity-rules §7.1, agent-os-l5yo; see backend.yml).
+concurrency:
+  group: frontend-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # Main re-run plan (agent-os-l5yo, capacity-rules §7.1): skips every job
+  # below on a push to main whose tree a PR run already tested green. See
+  # backend.yml's `plan` job for the full reasoning; the guard on each job
+  # must stay `!cancelled() && needs.plan.outputs.skip != 'true'`, never a bare
+  # success() (scripts/ci-tested-tree.test.mjs asserts it).
+  plan:
+    name: Main re-run plan
+    if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: read
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Skip main if a PR already tested this tree
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: node scripts/ci-tested-tree.mjs plan --contexts tested-tree/frontend --lockfiles frontend/pnpm-lock.yaml,pnpm-lock.yaml,backend/go.sum,backend/tools/geterrors/go.sum
+
   frontend:
     name: Lint, test, and build
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' }}
     # Runner: self-hosted by default, EXCEPT for pull requests from forks.
     # This repo is public with forking enabled, so a fork PR running on our own
     # hardware would be arbitrary code execution on the runner host. Falling
@@ -87,6 +130,14 @@ jobs:
         working-directory: frontend
         run: pnpm build
 
+      # The main re-run skip's own tests (agent-os-l5yo): its decision logic
+      # with a mocked API, and the needs/if wiring of the jobs it gates in
+      # backend.yml and this file. Here because this job is required, has Node
+      # and has no paths filter, so a PR that changes only the script or a
+      # workflow still runs them.
+      - name: ci-tested-tree tests
+        run: node --test scripts/ci-tested-tree.test.mjs
+
   # Advisory dead-code / unused-dependency gate (agent-os-237). Deliberately a
   # SEPARATE job from "Lint, test, and build" above: that job is a required
   # status check, and knip findings should flag — not block — a merge. This job
@@ -96,6 +147,8 @@ jobs:
   # as warnings only.
   knip:
     name: Dead code (knip)
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' }}
     # Runner: self-hosted by default, EXCEPT for pull requests from forks.
     # This repo is public with forking enabled, so a fork PR running on our own
     # hardware would be arbitrary code execution on the runner host. Falling
@@ -152,6 +205,8 @@ jobs:
   # is a branch-protection change made on its own.
   knip-production:
     name: Dead exports (knip --production)
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.skip != 'true' }}
     # Runner: self-hosted by default, EXCEPT for pull requests from forks.
     # This repo is public with forking enabled, so a fork PR running on our own
     # hardware would be arbitrary code execution on the runner host. Falling
@@ -197,3 +252,37 @@ jobs:
       - name: knip --production
         working-directory: frontend
         run: pnpm knip:production
+
+  # Records the tree this PR run tested (agent-os-l5yo) once EVERY job `plan`
+  # gates is green, the advisory knip jobs included: a knip red on the PR just
+  # means main runs. Like backend.yml's `record`, it runs the PR's own copy of
+  # the script with statuses:write, which a same-repo author already has; fork
+  # PRs are excluded. See backend.yml's `record` job for the rest.
+  record:
+    name: Record tested tree
+    needs: [frontend, knip, knip-production]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.frontend.result == 'success' && needs.knip.result == 'success' && needs.knip-production.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      # The status context name is read by plan above and, later, by the merge
+      # script's tested-base check: keep it stable.
+      - name: Record the tested tree
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/ci-tested-tree.mjs record --context tested-tree/frontend
