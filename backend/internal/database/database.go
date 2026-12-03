@@ -1,12 +1,14 @@
 package database
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/thinkbig1979/capstan/backend/internal/errdefs"
@@ -158,6 +160,12 @@ func NewWithMigrationsAndEncryptor(dataDir string, encryptor TokenEncryptor) (*D
 	if err != nil {
 		return nil, err
 	}
+	if dataDir == ":memory:" {
+		if err := loadMemTemplate(db); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
 	if err := RunMigrations(db); err != nil {
 		db.Close()
 		return nil, err
@@ -251,4 +259,83 @@ func notFound(err error, kind, key string) error {
 		return &errdefs.NotFoundError{Kind: kind, Key: key}
 	}
 	return err
+}
+
+// memTemplate is one migrated ":memory:" database, serialized once per
+// process. Only tests open ":memory:" (production passes its data directory),
+// and under -race a full migration costs about 0.4s against 18ms for loading
+// this copy, which put the services and handlers test packages past CI's
+// race budget (agent-os-v3e2). A clone still runs RunMigrations, which then
+// finds nothing to apply, and every step after it, so a stale or partial
+// template is completed rather than trusted. On-disk databases always
+// migrate in place.
+//
+// Only the bytes are kept: a *DB built here may sit inside a synctest bubble
+// (the first caller decides), and its goroutines and channels must not
+// outlive the call.
+var memTemplate struct {
+	once sync.Once
+	buf  []byte
+	err  error
+}
+
+func migratedMemTemplate() ([]byte, error) {
+	memTemplate.once.Do(func() {
+		db, err := NewWithEncryptor(":memory:", noEncryptor{})
+		if err != nil {
+			memTemplate.err = fmt.Errorf("open the :memory: template: %w", err)
+			return
+		}
+		defer db.Close()
+		if err := RunMigrations(db); err != nil {
+			memTemplate.err = fmt.Errorf("migrate the :memory: template: %w", err)
+			return
+		}
+		memTemplate.buf, memTemplate.err = serializeMain(db)
+	})
+	return memTemplate.buf, memTemplate.err
+}
+
+// loadMemTemplate replaces db's (empty, single-connection) main database with
+// a copy of the template. modernc's Deserialize copies the bytes, so clones
+// never share pages.
+func loadMemTemplate(db *DB) error {
+	buf, err := migratedMemTemplate()
+	if err != nil {
+		return err
+	}
+	conn, err := db.db.Conn(context.Background())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return conn.Raw(func(dc any) error {
+		d, ok := dc.(interface{ Deserialize([]byte) error })
+		if !ok {
+			return fmt.Errorf("sqlite driver connection %T cannot deserialize", dc)
+		}
+		return d.Deserialize(buf)
+	})
+}
+
+func serializeMain(db *DB) ([]byte, error) {
+	conn, err := db.db.Conn(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	var buf []byte
+	err = conn.Raw(func(dc any) error {
+		s, ok := dc.(interface{ Serialize() ([]byte, error) })
+		if !ok {
+			return fmt.Errorf("sqlite driver connection %T cannot serialize", dc)
+		}
+		var serr error
+		buf, serr = s.Serialize()
+		return serr
+	})
+	if err == nil && len(buf) == 0 {
+		err = errors.New("serialized :memory: template is empty")
+	}
+	return buf, err
 }
