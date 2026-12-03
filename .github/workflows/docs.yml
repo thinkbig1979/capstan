@@ -39,6 +39,13 @@ on:
   # Allow manual one-off runs from the Actions tab.
   workflow_dispatch:
 
+# A newer push to a PR cancels that PR's older run; a push to main or a
+# dispatch gets a group of its own run id, so it is never cancelled or queued
+# (capacity-rules §7.1, agent-os-l5yo; see backend.yml).
+concurrency:
+  group: docs-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   docs:
     name: Docs structure and coverage gates
