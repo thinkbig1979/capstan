@@ -139,17 +139,20 @@ class_of() {
 # --check-globs: every EXCLUDED_CLASSES glob must match a tracked file, so a
 # renamed or deleted path cannot silently drop out of its class.
 if [[ "${1:-}" == "--check-globs" ]]; then
-  tracked="$(git ls-files)" || die "git ls-files failed (run from a checkout)"
-  [[ -n "$tracked" ]] || die "git ls-files listed nothing"
+  # -z for the same reason as changed_paths: unquoted, byte-exact paths.
+  tracked=()
+  while IFS= read -r -d '' f; do tracked+=("$f"); done < <(git ls-files -z)
+  # The process substitution hides git's exit status; an empty list catches a failure.
+  ((${#tracked[@]} > 0)) || die "git ls-files listed nothing (run from a checkout)"
   stale=0
   for i in "${!CLASS_REGEXES[@]}"; do
     hit=0
-    while IFS= read -r f; do
+    for f in "${tracked[@]}"; do
       if [[ "$f" =~ ${CLASS_REGEXES[$i]} ]]; then
         hit=1
         break
       fi
-    done <<< "$tracked"
+    done
     if ((!hit)); then
       echo "safe-merge: stale glob, matches no tracked file: ${EXCLUDED_CLASSES[$i]}" >&2
       stale=1
@@ -286,16 +289,39 @@ fi
 # (agent-os-l5yo), switch to that record.
 merge_base="$(git merge-base "$base_sha" "$fetched_head")" || die "no merge base between $base_ref and PR #$pr"
 
+# Print one path per line, made safe for the line-based checks below: a path
+# holding a newline cannot be one line, so it is printed escaped behind a
+# leading `"`, which the unparseable-path refusal catches.
+emit_path() {
+  if [[ "$1" == *$'\n'* ]]; then
+    printf '"%s\n' "${1//$'\n'/\\n}"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
 # Changed paths between two commits, renames and copies counted on both sides.
+# Read with -z: without it git C-quotes a path holding non-ASCII bytes or `"`
+# ("scripts/caf\303\251.sh"), and the quote defeats every anchored class regex.
+# -z records are NUL-separated: a status, then one path, or two for R and C.
 changed_paths() {
-  local out
-  out="$(git diff --name-status -M -C "$1" "$2")" || return 1
-  local status a b
-  while IFS=$'\t' read -r status a b; do
-    [[ -n "$status" ]] || continue
-    printf '%s\n' "$a"
-    [[ -z "$b" ]] || printf '%s\n' "$b"
-  done <<< "$out"
+  local raw status a b
+  raw="$(mktemp)" || return 1
+  if ! git diff -z --name-status -M -C "$1" "$2" > "$raw"; then
+    rm -f "$raw"
+    return 1
+  fi
+  while IFS= read -r -d '' status; do
+    IFS= read -r -d '' a || { rm -f "$raw"; return 1; }
+    emit_path "$a"
+    case "$status" in
+      R* | C*)
+        IFS= read -r -d '' b || { rm -f "$raw"; return 1; }
+        emit_path "$b"
+        ;;
+    esac
+  done < "$raw"
+  rm -f "$raw"
 }
 
 pr_files="$(changed_paths "$merge_base" "$fetched_head")" || die "cannot diff PR #$pr"
@@ -313,6 +339,12 @@ if ((!up_to_date)); then
   excluded_hit=0
   while IFS= read -r f; do
     [[ -n "$f" ]] || continue
+    # Backstop: a quoted or escaped path cannot be classified, so refuse it.
+    if [[ "$f" == '"'* ]]; then
+      excluded_hit=1
+      refuse "cannot classify path $f (quoted or holds a newline) and the PR is behind $base_ref: rebase onto $base_ref and re-test"
+      continue
+    fi
     c="$(class_of "$f")"
     if [[ -n "$c" ]]; then
       excluded_hit=1

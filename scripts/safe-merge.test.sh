@@ -270,6 +270,43 @@ auth	frontend/src/components/auth/AuthPage.tsx
 lockfile	go.sum"
 expect_rc 0 && { [[ "$OUT" == "$want" ]] || bad "classify output differs"; } && ok
 
+CASE="N: a non-ASCII excluded path behind main is refused, naming the path"
+new_fixture n
+head="$(commit_on pr "$BASE" "scripts/café.sh" 'echo hi')"
+advance_main a.txt 'a2'
+publish_pr "$head"
+run_merge "$PR"
+expect_rc 1 && expect_out "'scripts/café.sh' is in excluded class 'ci-config'" && no_merge_call && ok
+
+CASE="O: an excluded path holding a double quote behind main is refused, naming the path"
+new_fixture o
+head="$(commit_on pr "$BASE" 'frontend/src/test/a"b.ts' 'x')"
+advance_main a.txt 'a2'
+publish_pr "$head"
+run_merge "$PR"
+expect_rc 1 && expect_out "'frontend/src/test/a\"b.ts' is in excluded class 'test-helpers'" && no_merge_call && ok
+
+CASE="P: renaming OUT of a non-ASCII excluded path behind main is refused"
+new_fixture p
+advance_main "backend/internal/middleware/çsrf.go" 'package middleware'
+git -C "$SEED" checkout --quiet -B pr main
+mkdir -p "$SEED/backend/internal/web"
+git -C "$SEED" mv "backend/internal/middleware/çsrf.go" "backend/internal/web/çsrf.go"
+git -C "$SEED" commit --quiet -m rename
+head="$(git -C "$SEED" rev-parse HEAD)"
+advance_main a.txt 'a2'
+publish_pr "$head"
+run_merge "$PR"
+expect_rc 1 && expect_out "'backend/internal/middleware/çsrf.go' is in excluded class 'auth'" && no_merge_call && ok
+
+CASE="Q: a path holding a newline behind main is refused as unclassifiable"
+new_fixture q
+head="$(commit_on pr "$BASE" $'frontend/src/x\ny.ts' 'x')"
+advance_main a.txt 'a2'
+publish_pr "$head"
+run_merge "$PR"
+expect_rc 1 && expect_out 'cannot classify path "frontend/src/x\ny.ts' && no_merge_call && ok
+
 CASE="M: every excluded-class glob matches a tracked file in this repo; a stale one is caught"
 # The real checkout keeps its own git config (CI may need safe.directory).
 OUT="$(cd "$SCRIPT_DIR/.." && env -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_NOSYSTEM bash "$SCRIPT" --check-globs 2>&1)"
