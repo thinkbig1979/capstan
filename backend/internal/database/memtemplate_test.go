@@ -31,6 +31,13 @@ func dumpDB(t *testing.T, db *DB) []string {
 	require.NoError(t, rows.Err())
 	require.NoError(t, rows.Close())
 	require.NotEmpty(t, tables)
+	// Header and connection values sqlite_master does not show. journal_mode
+	// is left out: it is wal on disk and memory for :memory:, by design.
+	for _, p := range []string{"user_version", "application_id", "auto_vacuum", "page_size", "encoding", "schema_version", "foreign_keys", "busy_timeout"} {
+		var v string
+		require.NoError(t, db.db.QueryRow("PRAGMA "+p).Scan(&v))
+		out = append(out, fmt.Sprintf("pragma %s %s", p, v))
+	}
 	for _, tbl := range tables {
 		cols := "*"
 		if tbl == "schema_migrations" {

@@ -283,7 +283,7 @@ func migratedMemTemplate() ([]byte, error) {
 	memTemplate.once.Do(func() {
 		db, err := NewWithEncryptor(":memory:", noEncryptor{})
 		if err != nil {
-			memTemplate.err = err
+			memTemplate.err = fmt.Errorf("open the :memory: template: %w", err)
 			return
 		}
 		defer db.Close()
