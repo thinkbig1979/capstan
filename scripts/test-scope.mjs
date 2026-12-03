@@ -331,6 +331,8 @@ function render(p) {
   return L.join('\n');
 }
 
+const fail = (msg) => { console.error(`test-scope: ${msg}`); process.exit(2); };
+
 function main(argv) {
   const json = argv.includes('--json');
   const args = argv.filter((a) => a !== '--json');
@@ -339,8 +341,15 @@ function main(argv) {
   else {
     const range = args[0] || 'origin/main...HEAD';
     rev = range.includes('..') ? range.split(/\.{2,3}/)[1] || 'HEAD' : range;
-    files = git(['diff', '--name-only', '-z', range]).split('\0').filter(Boolean);
-    diffs = parseDiff(git(['diff', '-U0', range]));
+    // Fail closed, never a plan: an end git cannot resolve (a shallow clone
+    // keeps a commit but not its parent) would otherwise die mid-diff.
+    const ends = range.includes('..') ? range.split(/\.{2,3}/).map((e) => e || 'HEAD') : [range];
+    const missing = ends.filter((e) => { try { git(['rev-parse', '--verify', '--quiet', `${e}^{commit}`], { stdio: ['ignore', 'pipe', 'ignore'] }); return false; } catch { return true; } });
+    if (missing.length) fail(`cannot resolve ${missing.join(', ')} in range ${range} (shallow clone? fetch more history)`);
+    try {
+      files = git(['diff', '--name-only', '-z', range], { stdio: ['ignore', 'pipe', 'pipe'] }).split('\0').filter(Boolean);
+      diffs = parseDiff(git(['diff', '-U0', range], { stdio: ['ignore', 'pipe', 'pipe'] }));
+    } catch (e) { fail(`git diff ${range} failed: ${String(e.stderr || e.message).trim().split('\n')[0]}`); }
   }
   if (!files.length) { console.error('test-scope: no changed files'); process.exit(1); }
   const p = plan({ files, diffs, tree: treeAt(rev) });

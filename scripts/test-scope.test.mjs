@@ -218,10 +218,40 @@ test('paths git C-quotes (non-ASCII, a double quote) are read and classified', (
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-// Replays of merged PRs (acceptance). Need history: skipped on a shallow clone.
+// Replays of merged PRs (acceptance). They need BOTH ends of `sha^..sha`: a
+// self-hosted runner's persistent workspace can hold a commit without its
+// parent (Frontend CI run 47113794287), so checking `sha` alone is not enough.
+const replaySkip = (sha, exists = has) => {
+  const missing = [`${sha}^`, sha].filter((r) => !exists(r));
+  return missing.length ? `missing ${missing.join(' and ')}` : false;
+};
+
+test('replaySkip: skips when either end of the range is missing, and names it', () => {
+  assert.equal(replaySkip('abc', () => true), false);
+  assert.equal(replaySkip('abc', (r) => r !== 'abc^'), 'missing abc^');
+  assert.equal(replaySkip('abc', (r) => r !== 'abc'), 'missing abc');
+  assert.equal(replaySkip('abc', () => false), 'missing abc^ and abc');
+});
+
+test('test-scope fails closed, no plan, when a range end cannot be resolved', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'test-scope-'));
+  try {
+    const g = (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8' });
+    g('init', '-q', '.'); g('config', 'user.email', 't@t'); g('config', 'user.name', 't');
+    writeFileSync(join(dir, 'a.go'), 'package a\n'); g('add', '.'); g('commit', '-qm', 'root');
+    let r;
+    try { execFileSync('node', [SCRIPT, 'HEAD^..HEAD'], { cwd: dir, encoding: 'utf8', stdio: 'pipe' }); } catch (e) { r = e; }
+    assert.ok(r, 'must exit non-zero');
+    assert.equal(r.status, 2);
+    assert.equal(r.stdout, '', 'no plan printed');
+    assert.match(r.stderr, /^test-scope: cannot resolve HEAD\^ in range HEAD\^\.\.HEAD/);
+    assert.doesNotMatch(r.stderr, /\n\s+at /, 'no stack trace');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 const replay = (sha) => JSON.parse(execFileSync('node', ['scripts/test-scope.mjs', `${sha}^..${sha}`, '--json'], { encoding: 'utf8' }));
 
-test('replay #766 (frontend, text)', { skip: !has('7f15763') && 'commit absent' }, () => {
+test('replay #766 (frontend, text)', { skip: replaySkip('7f15763') }, () => {
   const p = replay('7f15763');
   assert.equal(p.text, true);
   assert.equal(p.e2e.run, 'full');
@@ -229,7 +259,7 @@ test('replay #766 (frontend, text)', { skip: !has('7f15763') && 'commit absent' 
   assert.deepEqual(p.go, []);
 });
 
-test('replay #768 (backend)', { skip: !has('e949272') && 'commit absent' }, () => {
+test('replay #768 (backend)', { skip: replaySkip('e949272') }, () => {
   const p = replay('e949272');
   assert.equal(p.e2e.run, 'none');
   assert.equal(p.go.find((g) => g.pkg === './internal/services').run, null, 'whole package');
@@ -237,7 +267,7 @@ test('replay #768 (backend)', { skip: !has('e949272') && 'commit absent' }, () =
   assert.ok(p.guards.includes('bash scripts/check-docs.sh'));
 });
 
-test('replay #771 (deps, CI config)', { skip: !has('e1b832b') && 'commit absent' }, () => {
+test('replay #771 (deps, CI config)', { skip: replaySkip('e1b832b') }, () => {
   const p = replay('e1b832b');
   assert.equal(p.e2e.run, 'full');
   assert.ok(p.widen.some((w) => w.includes('§7.2')));
