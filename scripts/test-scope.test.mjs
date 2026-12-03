@@ -2,7 +2,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { categorize, parseDiff, goTouchedFuncs, textChanges, plan, relatedTests } from './test-scope.mjs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { categorize, parseDiff, goTouchedFuncs, textChanges, plan, relatedTests, cUnquote } from './test-scope.mjs';
+
+const SCRIPT = fileURLToPath(new URL('./test-scope.mjs', import.meta.url));
 
 const fakeTree = (map) => ({ files: Object.keys(map), read: (ps) => ps.map((p) => map[p]) });
 const diffOf = (file, hunks, isNew = false) =>
@@ -106,6 +112,36 @@ test('relatedTests: follows imports transitively, through the @/ alias', () => {
     'frontend/src/lib/__tests__/other.test.ts': "import x from '../other'",
   });
   assert.deepEqual(relatedTests(['frontend/src/lib/f.ts'], tree.files, tree.read), ['frontend/src/components/__tests__/C.test.tsx']);
+});
+
+test('paths git C-quotes (non-ASCII, a double quote) are read and classified', () => {
+  assert.equal(cUnquote('"frontend/src/caf\\303\\251.tsx"'), 'frontend/src/café.tsx');
+  assert.equal(cUnquote('"a/q\\"x.ts"'), 'a/q"x.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'test-scope-'));
+  try {
+    const g = (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8' });
+    g('init', '-q', '.'); g('config', 'user.email', 't@t'); g('config', 'user.name', 't');
+    // The test file exists before the change, so only the tree listing can find it.
+    mkdirSync(join(dir, 'frontend/src/components/__tests__'), { recursive: true });
+    writeFileSync(join(dir, 'frontend/src/components/Ü.tsx'), 'export const U = 1\n');
+    writeFileSync(join(dir, 'frontend/src/components/__tests__/Ü.test.tsx'), "import { U } from '../Ü'\n");
+    writeFileSync(join(dir, 'README.md'), 'x\n'); g('add', '.'); g('commit', '-qm', 'A');
+    mkdirSync(join(dir, 'backend/internal/database'), { recursive: true });
+    mkdirSync(join(dir, 'frontend/src/test'), { recursive: true });
+    const mig = 'backend/internal/database/migrations_café.go', helper = 'frontend/src/test/qu"ote.ts';
+    writeFileSync(join(dir, mig), 'package database\n\nfunc migrateCafé() {\n\tx := 1\n}\n');
+    writeFileSync(join(dir, helper), 'export const q = 1\n');
+    writeFileSync(join(dir, 'frontend/src/components/Ü.tsx'), 'export const U = 2\n');
+    g('add', '.'); g('commit', '-qm', 'B');
+    const p = JSON.parse(execFileSync('node', [SCRIPT, 'HEAD^..HEAD', '--json'], { cwd: dir, encoding: 'utf8' }));
+    assert.deepEqual(p.categories.schema, [mig]);
+    assert.deepEqual(p.categories['frontend-test-helpers'], [helper]);
+    assert.equal(p.categories.unknown, undefined);
+    assert.ok(p.widen.some((w) => w.startsWith(`${mig}: schema`)));
+    assert.equal(p.text, false, 'each diff is keyed by its real path, so no file falls back to "no diff, assume text"');
+    assert.deepEqual(p.vitest, ['frontend/src/components/__tests__/Ü.test.tsx'], 'the tree listing reads non-ASCII paths');
+    assert.deepEqual(p.goImporters, ['./...'], 'no go module here: go list fails, so widen to every package');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 // Replays of merged PRs (acceptance). Need history: skipped on a shallow clone.

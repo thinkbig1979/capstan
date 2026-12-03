@@ -59,11 +59,11 @@ while read -r id head event; do
   jobs=$(gh api "repos/{owner}/{repo}/actions/runs/$id/jobs?per_page=100" \
     --jq '.jobs[] | "\(.conclusion)\t\(.name)"') || die "GitHub API error reading jobs of run $id"
   ok=1
-  if [ -z "$jobs" ] || printf '%s\n' "$jobs" | command grep -qv $'^success\t'; then
+  if [ -z "$jobs" ] || command grep -qv $'^success\t' <<<"$jobs"; then
     ok=0
   fi
   for want in "${REQUIRED_JOBS[@]}"; do
-    printf '%s\n' "$jobs" | command grep -qxF "success	$want" || ok=0
+    command grep -qxF "success	$want" <<<"$jobs" || ok=0
   done
   if [ "$ok" = 1 ]; then
     echo "GREEN: run $id ($event) on $head, same tree, all jobs success"

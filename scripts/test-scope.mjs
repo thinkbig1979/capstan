@@ -61,16 +61,38 @@ export const SCREEN_SPECS = {
 export const screenOf = (f) => (SCREENS.find(([re]) => re.test(f)) || [null, null])[1];
 
 // --- diff parsing -----------------------------------------------------------
-// Split `git diff -U0` output into { file: { hunks: [{header, lines}], isNew } }.
+// git C-quotes a path holding a `"`, a control or a non-ASCII byte
+// ("frontend/src/caf\303\251.tsx"); undo it so the classifiers see the path.
+export function cUnquote(s) {
+  if (!s.startsWith('"')) return s;
+  const bytes = [];
+  const body = s.slice(1, -1);
+  const esc = { n: 10, t: 9, r: 13, b: 8, f: 12, v: 11, a: 7, '"': 34, '\\': 92 };
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] !== '\\') { bytes.push(...Buffer.from(body[i])); continue; }
+    const oct = body.slice(i + 1, i + 4);
+    if (/^[0-7]{3}$/.test(oct)) bytes.push(parseInt(oct, 8)), (i += 3);
+    else bytes.push(esc[body[++i]] ?? body.charCodeAt(i));
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+// Split `git diff -U0` output into { file: { hunks: [{header, lines}], isNew } },
+// keyed by the path on the ---/+++ lines (unquoted), not the ambiguous
+// `diff --git` line. Those lines are headers only before a file's first @@.
 export function parseDiff(text) {
   const out = {};
-  let cur = null;
+  let cur = null, head = false, a = null;
   for (const line of text.split('\n')) {
     let m;
-    if ((m = line.match(/^diff --git a\/(.*) b\/(.*)$/))) cur = out[m[2]] = { hunks: [], isNew: false };
+    if (line.startsWith('diff --git ')) cur = { hunks: [], isNew: false }, head = true, a = null;
     else if (!cur) continue;
-    else if (line === '--- /dev/null') cur.isNew = true;
-    else if ((m = line.match(/^@@ [^@]* @@ ?(.*)$/))) cur.hunks.push({ header: m[1], lines: [] });
+    else if (head && line.startsWith('--- ')) a = line.slice(4).replace(/\t$/, '');
+    else if (head && line.startsWith('+++ ')) {
+      const b = line.slice(4).replace(/\t$/, '');
+      cur.isNew = a === '/dev/null';
+      out[cUnquote(b === '/dev/null' ? a : b).replace(/^[ab]\//, '')] = cur;
+    } else if ((m = line.match(/^@@ [^@]* @@ ?(.*)$/))) head = false, cur.hunks.push({ header: m[1], lines: [] });
     else if (/^[+-](?![+-]{2} )/.test(line) && cur.hunks.length) cur.hunks.at(-1).lines.push(line);
   }
   return out;
@@ -129,16 +151,18 @@ export function textChanges(file, d) {
 // --- tree access (at a commit, or the working tree) ---------------------------
 function treeAt(rev) {
   const ref = rev || 'HEAD';
-  const files = git(['ls-tree', '-r', '--name-only', ref]).split('\n').filter(Boolean);
+  const files = git(['ls-tree', '-r', '-z', '--name-only', ref]).split('\0').filter(Boolean);
   const cache = new Map();
   const read = (paths) => {
     const want = paths.filter((p) => !cache.has(p));
     if (want.length) {
-      const out = rev ? git(['cat-file', '--batch'], { input: want.map((p) => `${ref}:${p}`).join('\n') + '\n', encoding: 'latin1' }) : null;
+      const out = rev ? git(['cat-file', '--batch'], { input: Buffer.from(want.map((p) => `${ref}:${p}`).join('\n') + '\n', 'utf8'), encoding: 'latin1' }) : null;
       if (rev) {
         let i = 0;
         for (const p of want) {
           const nl = out.indexOf('\n', i);
+          // A missing object would read as an empty file: no imports, no tests.
+          if (out.slice(i, nl).endsWith(' missing')) throw new Error(`test-scope: cannot read ${ref}:${p}`);
           const size = Number(out.slice(i, nl).split(' ')[2] || 0);
           cache.set(p, Buffer.from(out.slice(nl + 1, nl + 1 + size), 'latin1').toString('utf8'));
           i = nl + 1 + size + 1;
@@ -173,9 +197,12 @@ export function relatedTests(changed, files, read) {
 
 function goImporters(pkgDirs) {
   const mod = 'github.com/thinkbig1979/capstan/backend';
-  const out = execFileSync('go',
-    ['list', '-f', '{{.Dir}}|{{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}', './...'],
-    { cwd: 'backend', encoding: 'utf8' });
+  let out;
+  try {
+    out = execFileSync('go',
+      ['list', '-f', '{{.Dir}}|{{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}', './...'],
+      { cwd: 'backend', encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch { return ['backend/...']; } // cannot list importers: widen to every package
   const want = new Set(pkgDirs.map((d) => mod + d.replace(/^backend/, '')));
   const res = new Set();
   for (const line of out.split('\n').filter(Boolean)) {
@@ -313,7 +340,7 @@ function main(argv) {
   else {
     const range = args[0] || 'origin/main...HEAD';
     rev = range.includes('..') ? range.split(/\.{2,3}/)[1] || 'HEAD' : range;
-    files = git(['diff', '--name-only', range]).split('\n').filter(Boolean);
+    files = git(['diff', '--name-only', '-z', range]).split('\0').filter(Boolean);
     diffs = parseDiff(git(['diff', '-U0', range]));
   }
   if (!files.length) { console.error('test-scope: no changed files'); process.exit(1); }
