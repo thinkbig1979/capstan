@@ -98,23 +98,19 @@ export function parseDiff(text) {
   return out;
 }
 
-// m[1] = receiver type (methods), m[2] = func name.
-const FUNC = /^func\s+(?:\(\s*(?:\w+\s+)?\*?\s*([A-Za-z_]\w*)[^)]*\)\s*)?([A-Za-z_]\w*)/;
-// A method is keyed on its receiver type: its name (Run, Close) also matches
-// t.Run and every other receiver's method, so it would select every test.
-const ident = (m) => m && (m[1] || m[2]);
-// Identifiers a Go file's hunks touch, or null when a hunk sits outside any
-// func (a const, var or type change): the caller widens then. Import-only and
-// comment-only hunks touch nothing a test can observe.
-export function goTouchedFuncs(d) {
+const FUNC = /^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/;
+// The Test funcs a _test.go diff changes, or null when a hunk touches anything
+// else (a helper, a var, an import of a file that is not new): the caller then
+// runs the whole package. Comment-only hunks touch nothing.
+export function changedTests(d) {
   const names = new Set();
   for (const h of d.hunks) {
-    if (/^import\b/.test(h.header) || h.lines.every((l) => /^[+-]\s*(\/\/.*)?$/.test(l))) continue;
-    const own = h.lines.map((l) => ident(l.slice(1).match(FUNC))).filter(Boolean);
-    const head = ident(h.header.match(FUNC));
-    if (!head && !own.length) return null;
-    if (head) names.add(head);
-    own.forEach((n) => names.add(n));
+    if (h.lines.every((l) => /^[+-]\s*(\/\/.*)?$/.test(l))) continue;
+    const own = h.lines.map((l) => l.slice(1).match(FUNC)?.[1]).filter(Boolean);
+    const head = h.header.match(FUNC)?.[1];
+    const touched = [head, ...own].filter(Boolean);
+    if (!touched.length || touched.some((n) => !/^Test/.test(n))) return null;
+    touched.forEach((n) => names.add(n));
   }
   return names;
 }
@@ -122,34 +118,48 @@ export function goTouchedFuncs(d) {
 // Top-level funcs of a Go file: [{name, body}], body running to the next func.
 export function goFuncs(src) {
   const parts = src.split(/^(?=func\s)/m).slice(1);
-  return parts.map((p) => ({ name: p.match(FUNC)?.[2], body: p })).filter((f) => f.name);
+  return parts.map((p) => ({ name: p.match(FUNC)?.[1], body: p })).filter((f) => f.name);
 }
 
-const STRINGY = /(["'`])((?:(?!\1).)*[A-Za-z]{2,}(?:(?!\1).)*)\1|>([^<>{}]*[A-Za-z]{2,}[^<>{}]*)</g;
-const NOT_TEXT = /^\s*(import\b|export \* from|\/\/|\*|.*\b(className|data-testid|key|href|to|variant|size|type|id)=)/;
-// User-visible text changed? Returns the removed literals (for the pin sweep)
-// and whether any added or removed line carries text.
+// User-visible text: over-flagging is the accepted direction (§4 widens on
+// doubt). Frontend: the values of attributes that never render are stripped,
+// then any string literal, JSX text node or bare text line left counts. Go:
+// any string literal outside a log call or an import spec counts.
+const ATTR = /\b(className|variant|size|key|data-testid|id|href|to|type|ref|role|src)=(\{[^{}]*\}|"[^"]*"|'[^']*')/g;
+const LIT = /"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`([^`\n]*)`/g;
+const SKIP = /^\s*(import\b|export \* from|\/\/|\/?\*|package\b)/;
+const GO_LOG = /\b(log|slog|logger|logging)\.\w+\(/;
+const words = (s) => /[A-Za-z]{2,}/.test(s);
 export function textChanges(file, d) {
   if (!d) return { changed: true, old: [] };
   if (categorize(file) === 'help-docs') return { changed: true, old: [] };
-  const go = file.endsWith('.go'), fe = /^frontend\/src\/.*\.tsx?$/.test(file);
+  const go = file.endsWith('.go') && !file.endsWith('_test.go'), fe = categorize(file) === 'frontend';
   if (!go && !fe) return { changed: false, old: [] };
   const old = [];
   let changed = false;
   for (const l of d.hunks.flatMap((h) => h.lines)) {
-    const body = l.slice(1);
-    if (NOT_TEXT.test(body)) continue;
-    if (go && !/(errors\.New|Errorf|Error\(|[Mm]essage|writeJSON|http\.Error|"[A-Z][a-z]+ [a-z])/.test(body)) continue;
-    const lits = [...body.matchAll(STRINGY)].map((m) => (m[2] ?? m[3]).trim()).filter((s) => s.length >= 4 && !/^[\w./@-]+$/.test(s));
-    if (!lits.length) continue;
+    let body = l.slice(1);
+    if (SKIP.test(body) || (go && (GO_LOG.test(body) || /^\s*(\w+\s+)?"[^"]*"\s*$/.test(body)))) continue;
+    const found = [];
+    if (fe) {
+      body = body.replace(ATTR, '');
+      for (const m of body.matchAll(/>([^<>]*)</g)) if (words(m[1].replace(/\{[^{}]*\}/g, ''))) found.push(m[1]);
+      const bare = body.replace(/\{[^{}]*\}/g, ' ');
+      if (!/["'`<>=;(){}]/.test(bare) && words(bare)) found.push(bare);
+    }
+    for (const m of body.matchAll(LIT)) {
+      const v = m[1] ?? m[2] ?? m[3];
+      if (words(v) && !(go && m[3] !== undefined && /^\w+:"/.test(v))) found.push(v); // a Go struct tag is not text
+    }
+    if (!found.length) continue;
     changed = true;
-    if (l[0] === '-') old.push(...lits);
+    if (l[0] === '-') old.push(...found.map((x) => x.trim()).filter((x) => x.length >= 4));
   }
   return { changed, old };
 }
 
 // --- tree access (at a commit, or the working tree) ---------------------------
-function treeAt(rev) {
+export function treeAt(rev) {
   const ref = rev || 'HEAD';
   const files = git(['ls-tree', '-r', '-z', '--name-only', ref]).split('\0').filter(Boolean);
   const cache = new Map();
@@ -230,10 +240,13 @@ export function plan({ files, diffs, tree, importers = goImporters, pinSweep = (
     if (c.startsWith('backend') || c === 'schema') {
       const dir = path.posix.dirname(f.startsWith('backend/internal/integrationtest/') ? 'backend/internal/integrationtest/x' : f);
       const p = goPkg(dir);
-      const touched = d && !d.isNew ? goTouchedFuncs(d) : null;
-      if (c === 'backend-test' && d?.isNew) p.tests.add(`${path.posix.basename(f)}: all its tests`), p.newFiles = [...(p.newFiles || []), f];
-      else if (!touched) p.all = true, p.why.add(`${f}: change outside a func or no diff`);
-      else p.idents = new Set([...(p.idents || []), ...touched]);
+      if (c !== 'backend-test') p.all = true, p.why.add(`${f} changed`);
+      else if (d?.isNew) p.newFiles = [...(p.newFiles || []), f];
+      else {
+        const t = d && changedTests(d);
+        if (t) p.tests = new Set([...p.tests, ...t]);
+        else p.all = true, p.why.add(`${f}: change outside a Test func, or no diff`);
+      }
       if (c === 'schema' || c === 'backend-core') widen.push(`${f}: ${c} change, run ${dir} plus its importers`);
       if (c !== 'backend-test') { const g = goPkg('backend/internal'); g.all = true; g.why.add('root source-guard tests (package internal)'); }
     } else if (c === 'frontend') {
@@ -250,35 +263,42 @@ export function plan({ files, diffs, tree, importers = goImporters, pinSweep = (
     }
   }
 
-  // Go: -run patterns from tests that mention a touched identifier.
+  // Go: the whole package for any changed non-test file (identifier-keyed
+  // -run selection missed callers reached through fixtures, and census tests
+  // that name no caller). A change confined to tests runs just those tests.
   const goOut = [];
   for (const [dir, p] of [...go].sort()) {
-    const testFiles = tree.files.filter((f) => path.posix.dirname(f) === dir && f.endsWith('_test.go'));
     if (!p.all) {
-      const bodies = tree.read(testFiles).flatMap((s, i) => goFuncs(s).map((fn) => ({ ...fn, file: testFiles[i] })));
-      const names = new Set();
-      for (const fn of bodies) {
-        if (!/^Test/.test(fn.name)) continue;
-        if (p.newFiles?.includes(fn.file) || [...(p.idents || [])].some((id) => new RegExp(`\\b${id}\\b`).test(fn.body))) names.add(fn.name);
-      }
-      if (!names.size) p.all = true, p.why.add('no test mentions a touched func');
-      else p.run = [...names].sort();
+      const newOnes = (p.newFiles || []).flatMap((f) => goFuncs(tree.read([f])[0] || '').map((fn) => fn.name).filter((n) => /^Test/.test(n)));
+      p.run = [...new Set([...p.tests, ...newOnes])].sort();
+      if (!p.run.length) p.all = true, p.why.add('no Test func found in the changed tests');
     }
     goOut.push({ pkg: './' + dir.replace(/^backend\/?/, ''), run: p.all ? null : `^(${p.run.join('|')})$`, why: p.all ? [...p.why] : [] });
   }
-  // Source-guard tests elsewhere that name a changed Go file.
-  const goChanged = files.filter((f) => f.endsWith('.go') && !f.endsWith('_test.go'));
-  if (goChanged.length) {
+  // Tests in other packages that read a changed file by name: a source guard
+  // naming services/git.go, a test reading frontend/src/types/index.ts or
+  // docker/Dockerfile. Matched inside string literals anywhere in the test
+  // file (a path is often a package-level var), and the whole file's tests run.
+  // Also: a test outside the root guard package that parses Go source and
+  // reaches outside its own directory ("..") is a cross-package census
+  // (database's TestEverySettingsKeyIsClassified walks internal/ and cmd/);
+  // it runs whenever any non-test Go file changes.
+  const named = files.filter((f) => !/(_test\.go|\.test\.tsx?)$/.test(f)).map((f) => path.posix.basename(f));
+  const goSrc = files.some((f) => f.endsWith('.go') && !f.endsWith('_test.go'));
+  if (named.length) {
     const allTests = tree.files.filter((f) => f.startsWith('backend/') && f.endsWith('_test.go'));
     const contents = tree.read(allTests);
     for (const [i, tf] of allTests.entries()) {
-      const hits = goFuncs(contents[i]).filter((fn) => /^Test/.test(fn.name) && goChanged.some((g) => fn.body.includes(path.posix.basename(g))));
+      const lits = [...contents[i].matchAll(LIT)].map((m) => m[1] ?? m[2] ?? m[3]);
+      const crossScan = goSrc && !/^backend\/internal\/[^/]+_test\.go$/.test(tf)
+        && /\bparser\.Parse|\bpackages\.Load\(|\btoken\.NewFileSet\(/.test(contents[i]) && lits.some((v) => v === '..' || v.startsWith('../'));
+      if (!crossScan && !named.some((b) => lits.some((v) => v === b || v.endsWith('/' + b)))) continue;
       const pkg = './' + path.posix.dirname(tf).replace(/^backend\/?/, '');
+      const names = goFuncs(contents[i]).map((fn) => fn.name).filter((n) => /^Test/.test(n));
       const row = goOut.find((r) => r.pkg === pkg);
-      if (!hits.length || row?.run === null) continue;
-      const names = hits.map((h) => h.name);
+      if (!names.length || row?.run === null) continue;
       if (row) row.run = `^(${[...new Set([...row.run.slice(2, -2).split('|'), ...names])].sort().join('|')})$`;
-      else goOut.push({ pkg, run: `^(${names.join('|')})$`, why: [], note: `source guard naming a changed file (${path.posix.basename(tf)})` });
+      else goOut.push({ pkg, run: `^(${names.join('|')})$`, why: [], note: `${crossScan ? 'cross-package source scan' : 'reads a changed file by name'} (${path.posix.basename(tf)})` });
     }
   }
   const widenGo = widen.some((w) => /schema|backend-core/.test(w));
