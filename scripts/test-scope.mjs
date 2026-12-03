@@ -99,6 +99,10 @@ export function parseDiff(text) {
 }
 
 const FUNC = /^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)/;
+// A name `go test -run` can select: a top-level TestX where X is not
+// lowercase. TestMain, methods, helpers, Benchmark/Fuzz/Example are not; a
+// -run naming only those matches nothing and reads "ok [no tests to run]".
+const RUNNABLE = /^func\s+Test(?![a-z])(?!Main\b)\w*\s*\(/;
 // The Test funcs a _test.go diff changes, or null when a hunk touches anything
 // else (a helper, a var, an import of a file that is not new): the caller then
 // runs the whole package. Comment-only hunks touch nothing.
@@ -106,11 +110,9 @@ export function changedTests(d) {
   const names = new Set();
   for (const h of d.hunks) {
     if (h.lines.every((l) => /^[+-]\s*(\/\/.*)?$/.test(l))) continue;
-    const own = h.lines.map((l) => l.slice(1).match(FUNC)?.[1]).filter(Boolean);
-    const head = h.header.match(FUNC)?.[1];
-    const touched = [head, ...own].filter(Boolean);
-    if (!touched.length || touched.some((n) => !/^Test/.test(n))) return null;
-    touched.forEach((n) => names.add(n));
+    const decls = [h.header, ...h.lines.map((l) => l.slice(1))].filter((x) => FUNC.test(x));
+    if (!decls.length || decls.some((x) => !RUNNABLE.test(x))) return null;
+    decls.forEach((x) => names.add(x.match(FUNC)[1]));
   }
   return names;
 }
@@ -118,7 +120,7 @@ export function changedTests(d) {
 // Top-level funcs of a Go file: [{name, body}], body running to the next func.
 export function goFuncs(src) {
   const parts = src.split(/^(?=func\s)/m).slice(1);
-  return parts.map((p) => ({ name: p.match(FUNC)?.[1], body: p })).filter((f) => f.name);
+  return parts.map((p) => ({ name: p.match(FUNC)?.[1], test: RUNNABLE.test(p), body: p })).filter((f) => f.name);
 }
 
 // User-visible text: over-flagging is the accepted direction (§4 widens on
@@ -261,7 +263,7 @@ export function plan({ files, diffs, tree, importers = goImporters }) {
   const goOut = [];
   for (const [dir, p] of [...go].sort()) {
     if (!p.all) {
-      const newOnes = (p.newFiles || []).flatMap((f) => goFuncs(tree.read([f])[0] || '').map((fn) => fn.name).filter((n) => /^Test/.test(n)));
+      const newOnes = (p.newFiles || []).flatMap((f) => goFuncs(tree.read([f])[0] || '').filter((fn) => fn.test).map((fn) => fn.name));
       p.run = [...new Set([...p.tests, ...newOnes])].sort();
       if (!p.run.length) p.all = true, p.why.add('no Test func found in the changed tests');
     }
@@ -286,7 +288,7 @@ export function plan({ files, diffs, tree, importers = goImporters }) {
         && /\bparser\.Parse|\bpackages\.Load\(|\btoken\.NewFileSet\(/.test(contents[i]) && lits.some((v) => v === '..' || v.startsWith('../'));
       if (!crossScan && !named.some((b) => lits.some((v) => v === b || v.endsWith('/' + b)))) continue;
       const pkg = './' + path.posix.dirname(tf).replace(/^backend\/?/, '');
-      const names = goFuncs(contents[i]).map((fn) => fn.name).filter((n) => /^Test/.test(n));
+      const names = goFuncs(contents[i]).filter((fn) => fn.test).map((fn) => fn.name);
       const row = goOut.find((r) => r.pkg === pkg);
       if (!names.length || row?.run === null) continue;
       if (row) row.run = `^(${[...new Set([...row.run.slice(2, -2).split('|'), ...names])].sort().join('|')})$`;

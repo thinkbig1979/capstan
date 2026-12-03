@@ -49,6 +49,11 @@ test('changedTests: only Test funcs changed gives their names; a helper or var c
   assert.equal(changedTests(diffOf(f, [['func newFixture(t *testing.T) *fx {', '+\tx := 1']])[f]), null);
   assert.equal(changedTests(diffOf(f, [['var (', '+\tlimit = 3']])[f]), null);
   assert.deepEqual([...changedTests(diffOf(f, [['func TestA(t *testing.T) {', '+\t// why']])[f])], []);
+  // Names -run cannot select would give a vacuous "ok [no tests to run]": widen.
+  for (const decl of ['func TestMain(m *testing.M) {', 'func (f *fixture) TestHelper(t *testing.T) {', 'func Testable(t *testing.T) {',
+    'func BenchmarkA(b *testing.B) {', 'func FuzzA(f *testing.F) {', 'func ExampleA() {']) {
+    assert.equal(changedTests(diffOf(f, [[decl, '+\tx := 1']])[f]), null, decl);
+  }
 });
 
 test('textChanges: reviewer shapes count as text; pure markup does not', () => {
@@ -83,6 +88,10 @@ test('plan: a changed non-test Go file runs its whole package; a test-only chang
   assert.equal(p.e2e.run, 'none', 'backend-only runs no e2e');
   const q = plan({ files: [tf], diffs: diffOf(tf, [['func TestA(t *testing.T) {', '+\tx := 1']]), tree, importers: noImporters });
   assert.deepEqual(q.go, [{ pkg: './internal/services', run: '^(TestA)$', why: [] }]);
+  const nf = 'backend/internal/services/main_test.go';
+  const n = plan({ files: [nf], diffs: diffOf(nf, [['', '+func TestMain(m *testing.M) { m.Run() }']], true),
+    tree: fakeTree({ [nf]: 'package services\nfunc TestMain(m *testing.M) { m.Run() }\n' }), importers: noImporters });
+  assert.equal(n.go[0].run, null, 'a new file holding only TestMain runs the whole package');
 });
 
 // The reviewer's two fail-open shapes, against this repo's real services tests.
