@@ -110,6 +110,9 @@ func TestMaskSecrets_r2_LinearInLineLength(t *testing.T) {
 	}
 }
 
+// corpusExtrasR2 are the punctuation and flag pieces corpusR2 mixes in.
+var corpusExtrasR2 = []string{" ", ",", "(", "[", "?", "&", ";", "=", ":", `"`, "'", "--password", " -- ", "x(--a ", "${X}", "#"}
+
 // corpusR2 is the equality corpus: the mask2 env corpus through every path,
 // and random lines of the growth units mixed with the corpus values.
 func corpusR2() []string {
@@ -123,7 +126,7 @@ func corpusR2() []string {
 		units = append(units, u)
 	}
 	units = append(units, corpusValuesMask2...)
-	units = append(units, " ", ",", "(", "[", "?", "&", ";", "=", ":", `"`, "'", "--password", " -- ", "x(--a ", "${X}", "#")
+	units = append(units, corpusExtrasR2...)
 	// Map order is random: sort for a reproducible corpus.
 	sortStrings(units)
 	for c := 0; c < 3000; c++ {
@@ -144,14 +147,57 @@ func sortStrings(s []string) {
 	}
 }
 
+// corpusSampleStride keeps every Nth corpus entry when no recording is
+// written or checked. With no recording a corpus test asserts only what holds
+// on its own (no panic; for mask2 also the line count), and the full corpus cost 60-93s of
+// the services package's -race budget (agent-os-v3e2). A recording compares
+// entry by entry, so WRITE and CHECK still run the whole corpus.
+const corpusSampleStride = 10
+
+// sampleCorpus is every corpusSampleStride-th entry of corpus. It fails if
+// the sample lost any unit the corpus is built from. That is a floor, not
+// coverage of every combination; it is enough here because the r2 test
+// asserts nothing but "no panic" without a recording. mask2, whose line count
+// is a real check, samples by statement instead.
+func sampleCorpus(t *testing.T, corpus []string, units []string) []string {
+	t.Helper()
+	var out []string
+	for i := 0; i < len(corpus); i += corpusSampleStride {
+		out = append(out, corpus[i])
+	}
+	requireUnitsCovered(t, out, units)
+	return out
+}
+
+// requireUnitsCovered fails unless every unit shows in some sampled entry.
+func requireUnitsCovered(t *testing.T, sampled []string, units []string) {
+	t.Helper()
+	joined := strings.Join(sampled, "\n")
+	for _, u := range units {
+		require.Contains(t, joined, u, "the corpus sample lost a unit")
+	}
+}
+
 // With MASK_R2_WRITE=<file> it records every output; with
 // MASK_R2_CHECK=<file> (recorded before the change) every output must be
-// byte-for-byte the recorded one. With neither it only runs the corpus.
+// byte-for-byte the recorded one. With neither it asserts only that no
+// masker panics, over a sample of the corpus (sampleCorpus) through every
+// path and needle set.
 func TestMaskSecrets_r2_SameAsBeforeOverCorpus(t *testing.T) {
+	// Not a TotalAlloc measurement (allocBytes), so it may overlap others.
+	t.Parallel()
 	writePath, checkPath := os.Getenv("MASK_R2_WRITE"), os.Getenv("MASK_R2_CHECK")
 	needles := append(growthNeedlesR2(), "SEKRITa1", "x(--a", "u:SEKRITd4@h")
+	corpus := corpusR2()
+	if writePath == "" && checkPath == "" {
+		units := append(append([]string{}, corpusValuesMask2...), corpusExtrasR2...)
+		for _, u := range growthUnitsR2 {
+			units = append(units, u)
+		}
+		corpus = sampleCorpus(t, corpus, units)
+	}
 	var got []string
-	for _, text := range corpusR2() {
+	for _, text := range corpus {
 		for _, path := range []string{"docker-compose.yml", ".env", ""} {
 			for _, sec := range [][]string{nil, needles} {
 				out, n := MaskSecrets(text, path, sec)
