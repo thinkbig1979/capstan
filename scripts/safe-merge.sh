@@ -49,6 +49,11 @@ EXCLUDED_CLASSES=(
   # CI config, image and deploy, CI guard and merge tooling
   "ci-config|.github/**"
   "ci-config|backend/.golangci.yml"
+  "ci-config|frontend/eslint.config.js"
+  "ci-config|frontend/tsconfig*.json"
+  "ci-config|tsconfig.e2e.json"
+  "ci-config|frontend/knip*.jsonc"
+  "ci-config|frontend/vite.config.ts"
   "ci-config|backend/tools/**"
   "ci-config|docker/**"
   "ci-config|docker-compose*.yaml"
@@ -60,6 +65,7 @@ EXCLUDED_CLASSES=(
   "test-helpers|frontend/src/test/**"
   "test-helpers|backend/internal/integrationtest/harness.go"
   "test-helpers|**/testhelpers*_test.go"
+  "test-helpers|backend/testdata/**"
   # auth: middleware (registration and every guard), sessions, wiring, client
   "auth|backend/internal/middleware/**"
   "auth|backend/internal/handlers/auth.go"
@@ -75,6 +81,16 @@ EXCLUDED_CLASSES=(
   "auth|frontend/src/hooks/useAuth.ts"
   "auth|frontend/src/components/auth/**"
 )
+
+# In batch mode, a change on the BASE side in one of these classes also forces
+# a rebase: the PR's run never saw it, and it can change untouched code
+# (a dependency bump, a shared helper, the schema). ci-config and auth on the
+# base side are left to the base branch's own CI.
+BASE_SIDE_CLASSES=" lockfile test-helpers schema "
+
+# The GitHub Actions app. A required check whose protection entry names no app
+# is matched against this one.
+ACTIONS_APP_ID=15368
 
 REMOTE="${SAFE_MERGE_REMOTE:-origin}"
 # Seconds between polls of GitHub's computed fields. Tests set 0.
@@ -220,7 +236,7 @@ base_ref="$(jq -r '.base.ref' <<< "$pr_json")" || die "malformed PR JSON"
 [[ "$base_ref" =~ ^[A-Za-z0-9._/-]+$ ]] || die "cannot resolve base branch for PR #$pr"
 
 [[ "$state" == "open" ]] || refuse "PR is $state, not open"
-[[ "$draft" != "true" ]] || refuse "PR is a draft"
+[[ "$draft" == "false" ]] || refuse "PR is a draft (draft=$draft)"
 [[ "$mergeable" == "true" ]] || refuse "PR is not mergeable (mergeable=$mergeable, state=$mstate)"
 
 # --- checks on the head SHA ---
@@ -229,9 +245,17 @@ base_ref="$(jq -r '.base.ref' <<< "$pr_json")" || die "malformed PR JSON"
 # cannot drift from GitHub's. Unreadable or empty fails closed.
 prot="$(gh api "repos/$repo/branches/$base_ref/protection")" \
   || die "cannot read branch protection of $base_ref (needed for the required checks)"
-required="$(jq -r '[(.required_status_checks.contexts // [])[], ((.required_status_checks.checks // [])[] | .context)] | unique | .[]' <<< "$prot")" \
+# One "name<TAB>app id" line per required check. checks[] carries the app;
+# a bare contexts[] entry, or an app id of null or -1 ("any app"), is pinned to
+# the Actions app, so a same-named check from another app cannot satisfy it.
+required_tsv="$(jq -r --argjson actions "$ACTIONS_APP_ID" '
+  .required_status_checks as $r
+  | ([($r.checks // [])[] | {name: .context, app: (if (.app_id // -1) == -1 then $actions else .app_id end)}]) as $checks
+  | $checks + [($r.contexts // [])[] | select(. as $c | $checks | map(.name) | index($c) | not) | {name: ., app: $actions}]
+  | unique_by(.name) | .[] | [.name, (.app | tostring)] | @tsv' <<< "$prot")" \
   || die "malformed branch protection JSON for $base_ref"
-[[ -n "$required" ]] || die "branch protection of $base_ref names no required checks; refusing to judge a PR against nothing"
+[[ -n "$required_tsv" ]] || die "branch protection of $base_ref names no required checks; refusing to judge a PR against nothing"
+required="$(cut -f1 <<< "$required_tsv")"
 
 head_runs="$(gh api --paginate "repos/$repo/commits/$head_sha/check-runs?per_page=100" | jq -s '[.[].check_runs[]?]')" \
   || die "cannot read check-runs for $head_sha"
@@ -240,18 +264,20 @@ jq -e 'type == "array" and all(.[];
     and (.status | type) == "string" and (.conclusion | type) as $c | $c == "string" or $c == "null")' \
   <<< "$head_runs" > /dev/null || die "malformed check-runs for $head_sha (need id, name, status, conclusion on every run)"
 
-while IFS= read -r name; do
+while IFS=$'\t' read -r name app; do
   [[ -n "$name" ]] || continue
-  # Latest run (highest id) wins, so a re-run replaces an earlier failure.
-  verdict="$(jq -r --arg n "$name" '
-    [.[] | select(.name == $n)] | sort_by(.id) | last
+  [[ "$app" =~ ^[0-9]+$ ]] || die "required check '$name' has no usable app id ($app)"
+  # Latest run (highest id) of this name FROM THIS APP wins, so a re-run
+  # replaces an earlier failure and another app's same-named run counts for nothing.
+  verdict="$(jq -r --arg n "$name" --arg a "$app" '
+    [.[] | select(.name == $n and ((.app.id // "none") | tostring) == $a)] | sort_by(.id) | last
     | if . == null then "missing"
       elif .status != "completed" then "pending (" + .status + ")"
       elif .conclusion == "success" then "ok"
       else "failed (" + (.conclusion // "no conclusion") + ")" end' <<< "$head_runs")" \
     || die "malformed check-runs: cannot judge required check '$name'"
-  [[ "$verdict" == "ok" ]] || refuse "required check '$name' is $verdict on head ${head_sha:0:12}"
-done <<< "$required"
+  [[ "$verdict" == "ok" ]] || refuse "required check '$name' (app $app) is $verdict on head ${head_sha:0:12}"
+done <<< "$required_tsv"
 
 named="$(jq -R . <<< "$required" | jq -s .)" || die "cannot build the required-check list"
 # Captured, not read from `< <(jq ...)`: a jq error there is invisible to
@@ -274,6 +300,15 @@ done <<< "$others"
 
 base_tmp="refs/safe-merge/$pr/base"
 head_tmp="refs/safe-merge/$pr/head"
+scratch="$(mktemp -d)" || die "mktemp failed"
+# On every exit: drop the fetched refs (a worktree shares refs with the main
+# repo, so they would pile up there) and the scratch directory.
+cleanup() {
+  git update-ref -d "$base_tmp" 2> /dev/null || true
+  git update-ref -d "$head_tmp" 2> /dev/null || true
+  rm -rf "$scratch"
+}
+trap cleanup EXIT
 git fetch --quiet --no-tags "$REMOTE" "+refs/heads/$base_ref:$base_tmp" "+refs/pull/$pr/head:$head_tmp" \
   || die "cannot fetch $base_ref and refs/pull/$pr/head from $REMOTE"
 base_sha="$(git rev-parse --verify "$base_tmp^{commit}")" || die "cannot resolve fetched $base_ref"
@@ -305,23 +340,18 @@ emit_path() {
 # ("scripts/caf\303\251.sh"), and the quote defeats every anchored class regex.
 # -z records are NUL-separated: a status, then one path, or two for R and C.
 changed_paths() {
-  local raw status a b
-  raw="$(mktemp)" || return 1
-  if ! git diff -z --name-status -M -C "$1" "$2" > "$raw"; then
-    rm -f "$raw"
-    return 1
-  fi
+  local raw="$scratch/diff" status a b
+  git diff -z --name-status -M -C "$1" "$2" > "$raw" || return 1
   while IFS= read -r -d '' status; do
-    IFS= read -r -d '' a || { rm -f "$raw"; return 1; }
+    IFS= read -r -d '' a || return 1
     emit_path "$a"
     case "$status" in
       R* | C*)
-        IFS= read -r -d '' b || { rm -f "$raw"; return 1; }
+        IFS= read -r -d '' b || return 1
         emit_path "$b"
         ;;
     esac
   done < "$raw"
-  rm -f "$raw"
 }
 
 pr_files="$(changed_paths "$merge_base" "$fetched_head")" || die "cannot diff PR #$pr"
@@ -352,9 +382,22 @@ if ((!up_to_date)); then
     fi
   done <<< "$pr_files"
 
+  base_files="$(changed_paths "$merge_base" "$base_sha")" || die "cannot diff $base_ref since the merge base"
+  base_files="$(sort -u <<< "$base_files")"
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    if [[ "$f" == '"'* ]]; then
+      refuse "cannot classify $base_ref-side path $f (holds a newline): rebase onto $base_ref and re-test"
+      continue
+    fi
+    c="$(class_of "$f")"
+    if [[ -n "$c" && "$BASE_SIDE_CLASSES" == *" $c "* ]]; then
+      refuse "$base_ref changed '$f' (excluded class '$c') since ${merge_base:0:12} and the PR was never tested against it: rebase onto $base_ref and re-test"
+    fi
+  done <<< "$base_files"
+
   if ((!excluded_hit)); then
-    base_files="$(changed_paths "$merge_base" "$base_sha")" || die "cannot diff $base_ref since the merge base"
-    overlap="$(comm -12 <(printf '%s\n' "$pr_files") <(sort -u <<< "$base_files"))"
+    overlap="$(comm -12 <(printf '%s\n' "$pr_files") <(printf '%s\n' "$base_files"))"
     while IFS= read -r f; do
       [[ -n "$f" ]] || continue
       refuse "'$f' changed both in the PR and on $base_ref since ${merge_base:0:12}: rebase onto $base_ref and re-test"
@@ -364,14 +407,14 @@ fi
 
 # Predicted landed tree. Exit 1 is a conflict; anything else is a tool error.
 set +e
-mt_out="$(git merge-tree --write-tree "$base_sha" "$fetched_head" 2>&1)"
+mt_out="$(git merge-tree --write-tree "$base_sha" "$fetched_head" 2> "$scratch/merge-tree.err")"
 mt_rc=$?
 set -e
 predicted_tree=""
 case "$mt_rc" in
   0) predicted_tree="$(head -n 1 <<< "$mt_out")" ;;
   1) refuse "git merge-tree of $base_ref and the PR head is not clean: rebase onto $base_ref and re-test" ;;
-  *) die "git merge-tree failed (exit $mt_rc; needs git >= 2.38): $mt_out" ;;
+  *) die "git merge-tree failed (exit $mt_rc; needs git >= 2.38): $(cat "$scratch/merge-tree.err")" ;;
 esac
 head_tree="$(git rev-parse --verify "$fetched_head^{tree}")" || die "cannot resolve PR head tree"
 

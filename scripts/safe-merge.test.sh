@@ -88,7 +88,9 @@ new_fixture() {
   git -C "$SEED" remote add origin "$FX/origin.git"
   git -C "$SEED" push --quiet origin main
   BASE="$(git -C "$SEED" rev-parse HEAD)"
-  printf '{"required_status_checks":{"contexts":["%s","%s"]}}\n' "${REQUIRED[@]}" > "$FX/protection.json"
+  # One required check via checks[] with its app, one via a bare contexts[] entry.
+  printf '{"required_status_checks":{"contexts":["%s","%s"],"checks":[{"context":"%s","app_id":15368}]}}\n' \
+    "${REQUIRED[0]}" "${REQUIRED[1]}" "${REQUIRED[0]}" > "$FX/protection.json"
 }
 
 # commit_on REF FROM PATH CONTENT...: commit files on top of FROM, set REF in seed.
@@ -117,7 +119,7 @@ publish_pr() {
   local sha="$1" concl="${2:-success}"
   git -C "$SEED" push --quiet origin "$sha:refs/pull/$PR/head"
   printf '{"state":"open","draft":false,"mergeable":true,"mergeable_state":"clean","merged":false,"head":{"sha":"%s"},"base":{"ref":"main"}}\n' "$sha" > "$FX/pr.json"
-  printf '{"check_runs":[{"id":1,"name":"%s","head_sha":"%s","status":"completed","conclusion":"%s"},{"id":2,"name":"%s","head_sha":"%s","status":"completed","conclusion":"success"},{"id":3,"name":"Docs structure and coverage gates","head_sha":"%s","status":"completed","conclusion":"success"}]}\n' \
+  printf '{"check_runs":[{"id":1,"name":"%s","head_sha":"%s","status":"completed","conclusion":"%s","app":{"id":15368}},{"id":2,"name":"%s","head_sha":"%s","status":"completed","conclusion":"success","app":{"id":15368}},{"id":3,"name":"Docs structure and coverage gates","head_sha":"%s","status":"completed","conclusion":"success","app":{"id":15368}}]}\n' \
     "${REQUIRED[0]}" "$sha" "$concl" "${REQUIRED[1]}" "$sha" "$sha" > "$FX/runs.json"
   WORK="$FX/work"
   rm -rf "$WORK"
@@ -142,6 +144,11 @@ bad() {
 expect_rc() { [[ "$RC" == "$1" ]] || { bad "exit $RC, want $1"; return 1; }; }
 expect_out() { [[ "$OUT" == *"$1"* ]] || { bad "output lacks: $1"; return 1; }; }
 expect_no_out() { [[ "$OUT" != *"$1"* ]] || { bad "output has: $1"; return 1; }; }
+no_refs_left() {
+  local left
+  left="$(git -C "$WORK" for-each-ref refs/safe-merge)"
+  [[ -z "$left" ]] || { bad "refs left behind: $left"; return 1; }
+}
 no_merge_call() { [[ ! -e "$FX/merge-args" ]] || { bad "gh pr merge was called: $(cat "$FX/merge-args")"; return 1; }; }
 
 # --- cases ---
@@ -153,7 +160,7 @@ advance_main a.txt 'a2'
 publish_pr "$head"
 run_merge "$PR"
 expect_rc 1 && expect_out "'backend/internal/database/migrations.go' is in excluded class 'schema' and the PR is behind main" \
-  && expect_out "VERDICT refused" && no_merge_call && ok
+  && expect_out "VERDICT refused" && no_merge_call && no_refs_left && ok
 
 CASE="A2: the same refusal under --dry-run"
 run_merge "$PR" --dry-run
@@ -196,7 +203,7 @@ new_fixture f
 head="$(commit_on pr "$BASE" frontend/src/x.ts 'export const x = 2')"
 publish_pr "$head" failure
 run_merge "$PR" --dry-run
-expect_rc 1 && expect_out "required check 'Build, vet, and unit tests' is failed (failure)" && ok
+expect_rc 1 && expect_out "required check 'Build, vet, and unit tests' (app 15368) is failed (failure)" && ok
 
 CASE="G: unreadable branch protection is a tooling error, no merge"
 new_fixture g
@@ -213,7 +220,7 @@ advance_main a.txt 'a2'
 publish_pr "$head"
 run_merge "$PR"
 args="$(cat "$FX/merge-args" 2>/dev/null)"
-expect_rc 0 && expect_out "landed tree matches the predicted tree" \
+expect_rc 0 && expect_out "landed tree matches the predicted tree" && no_refs_left \
   && { [[ "$args" == "pr merge $PR --repo o/capstan --squash --match-head-commit $head" ]] || bad "merge args: $args"; } && ok
 
 CASE="I: main moving between the check and the merge exits 3 MISMATCH"
@@ -251,7 +258,8 @@ OUT="$(bash "$SCRIPT" --classify \
   docker-compose.prod.yaml testing/tests/playwright/helpers/docker-fixture.ts \
   backend/internal/handlers/testhelpers_test.go backend/internal/middleware/csrf.go \
   frontend/src/components/auth/AuthPage.tsx frontend/src/pages/Dashboard.tsx \
-  backend/internal/handlers/compose.go go.sum 2>&1)"
+  backend/internal/handlers/compose.go go.sum \
+  frontend/tsconfig.app.json tsconfig.e2e.json frontend/knip.production.jsonc backend/testdata/env-files/simple.env 2>&1)"
 RC=$?
 want="schema	backend/internal/database/migrations.go
 lockfile	pnpm-lock.yaml
@@ -267,7 +275,11 @@ auth	backend/internal/middleware/csrf.go
 auth	frontend/src/components/auth/AuthPage.tsx
 -	frontend/src/pages/Dashboard.tsx
 -	backend/internal/handlers/compose.go
-lockfile	go.sum"
+lockfile	go.sum
+ci-config	frontend/tsconfig.app.json
+ci-config	tsconfig.e2e.json
+ci-config	frontend/knip.production.jsonc
+test-helpers	backend/testdata/env-files/simple.env"
 expect_rc 0 && { [[ "$OUT" == "$want" ]] || bad "classify output differs"; } && ok
 
 CASE="N: a non-ASCII excluded path behind main is refused, naming the path"
@@ -307,6 +319,75 @@ publish_pr "$head"
 run_merge "$PR"
 expect_rc 1 && expect_out 'cannot classify path "frontend/src/x\ny.ts' && no_merge_call && ok
 
+# up_to_date_pr NAME: an up-to-date, otherwise mergeable PR, for the refusal cases.
+up_to_date_pr() {
+  new_fixture "$1"
+  head="$(commit_on pr "$BASE" frontend/src/x.ts 'export const x = 2')"
+  publish_pr "$head"
+}
+edit_json() { jq "$2" "$FX/$1" > "$FX/$1.tmp" && mv "$FX/$1.tmp" "$FX/$1"; }
+
+CASE="R: a closed PR is refused"
+up_to_date_pr r
+edit_json pr.json '.state = "closed"'
+run_merge "$PR"
+expect_rc 1 && expect_out "PR is closed, not open" && no_merge_call && ok
+
+CASE="S: a draft PR, and a PR with no draft field, are refused"
+up_to_date_pr s
+edit_json pr.json '.draft = true'
+run_merge "$PR"
+if expect_rc 1 && expect_out "PR is a draft (draft=true)" && no_merge_call; then
+  edit_json pr.json 'del(.draft)'
+  run_merge "$PR"
+  expect_rc 1 && expect_out "PR is a draft (draft=null)" && no_merge_call && ok
+fi
+
+CASE="T: mergeable=false, and mergeable still null after polling, are refused"
+up_to_date_pr t
+edit_json pr.json '.mergeable = false | .mergeable_state = "dirty"'
+run_merge "$PR"
+if expect_rc 1 && expect_out "PR is not mergeable (mergeable=false, state=dirty)" && no_merge_call; then
+  edit_json pr.json '.mergeable = null | .mergeable_state = "unknown"'
+  run_merge "$PR"
+  expect_rc 1 && expect_out "PR is not mergeable (mergeable=null, state=unknown)" && no_merge_call && ok
+fi
+
+CASE="U: a queued or failed NON-required check is refused"
+up_to_date_pr u
+edit_json runs.json '(.check_runs[] | select(.id == 3)) |= (.status = "queued" | .conclusion = null)'
+run_merge "$PR"
+if expect_rc 1 && expect_out "check 'Docs structure and coverage gates' is pending (queued)" && no_merge_call; then
+  edit_json runs.json '(.check_runs[] | select(.id == 3)) |= (.status = "completed" | .conclusion = "failure")'
+  run_merge "$PR"
+  expect_rc 1 && expect_out "check 'Docs structure and coverage gates' is failed (failure)" && no_merge_call && ok
+fi
+
+CASE="V: a same-named required check from another app does not satisfy it (checks[] and contexts[] entries)"
+up_to_date_pr v
+edit_json runs.json '.check_runs |= map(.app.id = 999)'
+run_merge "$PR"
+expect_rc 1 && expect_out "required check 'Build, vet, and unit tests' (app 15368) is missing" \
+  && expect_out "required check 'Lint (golangci-lint)' (app 15368) is missing" && no_merge_call && ok
+
+CASE="W: in batch mode, main changing a lockfile, test helper or schema file is refused, naming it"
+new_fixture w
+head="$(commit_on pr "$BASE" frontend/src/x.ts 'export const x = 2')"
+advance_main frontend/pnpm-lock.yaml 'lock2' backend/testdata/f.env 'X=1' backend/internal/database/migrations.go 'package database // main'
+publish_pr "$head"
+run_merge "$PR"
+expect_rc 1 && expect_out "main changed 'frontend/pnpm-lock.yaml' (excluded class 'lockfile')" \
+  && expect_out "main changed 'backend/testdata/f.env' (excluded class 'test-helpers')" \
+  && expect_out "main changed 'backend/internal/database/migrations.go' (excluded class 'schema')" && no_merge_call && ok
+
+CASE="X: in batch mode, main changing ci-config or auth files is left to main CI (dry run passes)"
+new_fixture x
+head="$(commit_on pr "$BASE" frontend/src/x.ts 'export const x = 2')"
+advance_main .github/workflows/ci.yml 'on: push' backend/internal/middleware/auth.go 'package middleware'
+publish_pr "$head"
+run_merge "$PR" --dry-run
+expect_rc 0 && expect_out "VERDICT batch" && no_refs_left && ok
+
 CASE="M: every excluded-class glob matches a tracked file in this repo; a stale one is caught"
 # The real checkout keeps its own git config (CI may need safe.directory).
 OUT="$(cd "$SCRIPT_DIR/.." && env -u GIT_CONFIG_GLOBAL -u GIT_CONFIG_NOSYSTEM bash "$SCRIPT" --check-globs 2>&1)"
@@ -315,7 +396,7 @@ expect_rc 0 && expect_out "excluded-class globs match a tracked file" && {
   # Control: a repo without the excluded paths must report stale globs.
   OUT="$(cd "$FX/work" && bash "$SCRIPT" --check-globs 2>&1)"
   RC=$?
-  expect_rc 1 && expect_out "stale glob, matches no tracked file: auth|backend/internal/middleware/**"
+  expect_rc 1 && expect_out "stale glob, matches no tracked file: ci-config|frontend/eslint.config.js"
 } && ok
 
 echo "safe-merge.test: $PASS passed, $FAIL failed"
