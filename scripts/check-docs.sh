@@ -27,7 +27,7 @@ set -u
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-CHECK_NAMES="readme-size contributing readme-clean docs-tree links navigation env-coverage line-continuation networkidle-probes locator-count-guard ws-registration close-reason getter-errors ws-read-deadline path-containment trusted-networks compose-parity ticker-stop env-hand-parse project-name-lookup stack-write-callers rclone-delete-argv goroutine-sends settings-writes push-switch-writers full-row-selects arm-refusal pipefail-grep-q awk-portability analysis-caches dockerhub-pulls"
+CHECK_NAMES="readme-size contributing readme-clean docs-tree links navigation env-coverage line-continuation networkidle-probes locator-count-guard ws-registration close-reason getter-errors ws-read-deadline path-containment trusted-networks compose-parity ticker-stop env-hand-parse project-name-lookup stack-write-callers rclone-delete-argv goroutine-sends settings-writes push-switch-writers full-row-selects arm-refusal pipefail-grep-q awk-portability analysis-caches dockerhub-pulls safe-merge"
 
 REQUIRED_DOCS="docs/getting-started.md
 docs/how-to/deploy-production.md
@@ -1542,6 +1542,27 @@ check_dockerhub_pulls() {
   return 1
 }
 
+# check_safe_merge runs scripts/safe-merge.test.sh, the offline tests of the
+# merge script (agent-os-zq6l): a fake gh and local bare repos, no network. The
+# script gates merges rather than scanning the tree, so its tests are the check.
+check_safe_merge() {
+  local test="$SCRIPT_DIR/safe-merge.test.sh"
+  if [ ! -f "$test" ]; then
+    echo "FAIL: safe-merge - $test not found"
+    return 1
+  fi
+  local out status
+  out=$(bash "$test" 2>&1)
+  status=$?
+  if [ "$status" -eq 0 ]; then
+    echo "PASS: safe-merge - $(tail -n 1 <<<"$out")"
+    return 0
+  fi
+  echo "FAIL: safe-merge - scripts/safe-merge.test.sh exited $status:"
+  echo "$out"
+  return 1
+}
+
 # check_analysis_caches delegates to scripts/check-analysis-caches.sh: on a
 # self-hosted runner every golangci-lint, go vet and staticcheck step runs over
 # a per-run GOCACHE under RUNNER_TEMP, so an analyzer verdict never comes from
@@ -1614,6 +1635,7 @@ Valid check names:
   awk-portability every awk-using check-*.sh --self-test also passes under mawk, the awk on CI
   analysis-caches every golangci-lint, go vet and staticcheck step on a self-hosted job runs over a per-run GOCACHE
   dockerhub-pulls no CI or release image pull from Docker Hub; ECR Public mirror pulls paced or retried
+  safe-merge      scripts/safe-merge.sh refuses what it must (offline tests: excluded class behind main, overlap, red checks)
 
 With no arguments, all checks run and a summary is printed.
 USAGE
@@ -1652,6 +1674,7 @@ run_check() {
     awk-portability) check_awk_portability ;;
     analysis-caches) check_analysis_caches ;;
     dockerhub-pulls) check_dockerhub_pulls ;;
+    safe-merge) check_safe_merge ;;
     *) return 2 ;;
   esac
 }
