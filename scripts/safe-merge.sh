@@ -300,15 +300,21 @@ done <<< "$others"
 
 base_tmp="refs/safe-merge/$pr/base"
 head_tmp="refs/safe-merge/$pr/head"
-scratch="$(mktemp -d)" || die "mktemp failed"
-# On every exit: drop the fetched refs (a worktree shares refs with the main
-# repo, so they would pile up there) and the scratch directory.
+# On every exit, including INT and TERM: drop the fetched refs (a worktree
+# shares refs with the main repo, so they would pile up there) and the scratch
+# directory. The trap is armed before the directory exists, so no window
+# leaves one behind. mktemp makes it under $TMPDIR, else /tmp.
+scratch=""
 cleanup() {
   git update-ref -d "$base_tmp" 2> /dev/null || true
   git update-ref -d "$head_tmp" 2> /dev/null || true
-  rm -rf "$scratch"
+  [[ -z "$scratch" ]] || rm -rf -- "$scratch"
 }
 trap cleanup EXIT
+# Without these, bash killed by TERM skips the EXIT trap. exit runs it.
+trap 'exit 130' INT
+trap 'exit 143' TERM
+scratch="$(mktemp -d)" || die "mktemp failed"
 git fetch --quiet --no-tags "$REMOTE" "+refs/heads/$base_ref:$base_tmp" "+refs/pull/$pr/head:$head_tmp" \
   || die "cannot fetch $base_ref and refs/pull/$pr/head from $REMOTE"
 base_sha="$(git rev-parse --verify "$base_tmp^{commit}")" || die "cannot resolve fetched $base_ref"

@@ -18,6 +18,10 @@ export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
 export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export SAFE_MERGE_SLEEP=0
+# The script's scratch dirs land here, so a leak is visible to no_refs_left
+# and never reaches the real /tmp.
+export TMPDIR="$ROOT/tmp"
+mkdir -p "$TMPDIR"
 
 REQUIRED=("Build, vet, and unit tests" "Lint (golangci-lint)")
 PR=7
@@ -32,6 +36,12 @@ echo "$*" >> "$FX/gh-calls"
 case "$1 ${2:-}" in
   "repo view") echo '{"nameWithOwner":"o/capstan"}'; exit 0 ;;
   "pr merge")
+    if [[ -f "$FX/hang-merge" ]]; then
+      # Signal case: hold the merge call open, then fail without merging.
+      touch "$FX/merge-started"
+      sleep 2
+      exit 1
+    fi
     echo "$*" > "$FX/merge-args"
     # Simulate GitHub's squash: one commit on main whose tree is main+head.
     export GIT_DIR="$FX/origin.git"
@@ -148,6 +158,8 @@ no_refs_left() {
   local left
   left="$(git -C "$WORK" for-each-ref refs/safe-merge)"
   [[ -z "$left" ]] || { bad "refs left behind: $left"; return 1; }
+  left="$(ls -A "$TMPDIR")"
+  [[ -z "$left" ]] || { bad "scratch left behind in TMPDIR: $left"; return 1; }
 }
 no_merge_call() { [[ ! -e "$FX/merge-args" ]] || { bad "gh pr merge was called: $(cat "$FX/merge-args")"; return 1; }; }
 
@@ -387,6 +399,46 @@ advance_main .github/workflows/ci.yml 'on: push' backend/internal/middleware/aut
 publish_pr "$head"
 run_merge "$PR" --dry-run
 expect_rc 0 && expect_out "VERDICT batch" && no_refs_left && ok
+
+CASE="Y: a copy record (C) before an excluded path is parsed as two paths; the excluded path is still refused"
+new_fixture y
+big="$(seq 1 200)"
+git -C "$SEED" checkout --quiet -B main "$BASE"
+printf '%s\n' "$big" > "$SEED/frontend/src/big.ts"
+git -C "$SEED" add -A && git -C "$SEED" commit --quiet -m big && git -C "$SEED" push --quiet origin main
+BASE2="$(git -C "$SEED" rev-parse main)"
+git -C "$SEED" checkout --quiet -B pr "$BASE2"
+printf '%s\n201\n' "$big" > "$SEED/frontend/src/big.ts"
+printf '%s\n' "$big" > "$SEED/frontend/src/big_copy.ts"
+mkdir -p "$SEED/scripts" && printf 'echo\n' > "$SEED/scripts/zz.sh"
+git -C "$SEED" add -A && git -C "$SEED" commit --quiet -m copy
+head="$(git -C "$SEED" rev-parse HEAD)"
+advance_main a.txt 'a2'
+publish_pr "$head"
+# Fixture proof: git must emit a C record for this diff, or the case tests nothing.
+copies="$(git -C "$SEED" diff --name-status -M -C "$BASE2" "$head" | command grep -c '^C')"
+run_merge "$PR"
+if [[ "$copies" != 1 ]]; then
+  bad "fixture produced $copies copy records, want 1"
+else
+  expect_rc 1 && expect_out "'scripts/zz.sh' is in excluded class 'ci-config'" && no_merge_call && no_refs_left && ok
+fi
+
+CASE="Z: TERM during the merge call still removes the scratch dir and the fetched refs (exit 143)"
+up_to_date_pr z
+touch "$FX/hang-merge"
+(cd "$WORK" && exec bash "$SCRIPT" "$PR") > "$FX/z.out" 2>&1 &
+zpid=$!
+for _ in $(seq 1 100); do [[ -e "$FX/merge-started" ]] && break; sleep 0.1; done
+kill -TERM "$zpid"
+wait "$zpid"
+RC=$?
+OUT="$(cat "$FX/z.out")"
+if [[ ! -e "$FX/merge-started" ]]; then
+  bad "the script never reached gh pr merge"
+else
+  expect_rc 143 && no_refs_left && ok
+fi
 
 CASE="M: every excluded-class glob matches a tracked file in this repo; a stale one is caught"
 # The real checkout keeps its own git config (CI may need safe.directory).
