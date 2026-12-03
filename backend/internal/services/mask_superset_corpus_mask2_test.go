@@ -116,7 +116,14 @@ type corpusRecordMask2 struct {
 }
 
 func TestMaskCorpus_mask2_SupersetOfBase(t *testing.T) {
+	// Not a TotalAlloc measurement (allocBytes), so it may overlap others.
+	t.Parallel()
 	writePath, checkPath := os.Getenv("MASK2_CORPUS_WRITE"), os.Getenv("MASK2_CORPUS_CHECK")
+	// With no recording, every corpusSampleStride-th case (see sampleCorpus).
+	// Each case's env is still drawn, so the rng and the recorded corpus
+	// stay the same.
+	sample := writePath == "" && checkPath == ""
+	var sampled []string
 	var base []corpusRecordMask2
 	if checkPath != "" {
 		f, err := os.Open(checkPath) //nolint:gosec // G304: a test fixture path from the person running it
@@ -145,6 +152,12 @@ func TestMaskCorpus_mask2_SupersetOfBase(t *testing.T) {
 	firstViolation := map[string]string{}
 	for c := 0; c < cases; c++ {
 		env := corpusEnvMask2(rng)
+		if sample {
+			if c%corpusSampleStride != 0 {
+				continue
+			}
+			sampled = append(sampled, env)
+		}
 		out := corpusOutputsMask2(t, env)
 		for _, name := range []string{"maskEnv", "maskCompose", "maskText"} {
 			require.Equal(t, strings.Count(env, "\n"), strings.Count(out[name], "\n"), "MaskSecrets keeps the line count: %q", env)
@@ -188,7 +201,11 @@ func TestMaskCorpus_mask2_SupersetOfBase(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("cases=%d compared=%d differed=%v violations=%v leaks=%v fragmentLeaks=%v", cases, compared, differed, violations, leaks, fragLeaks)
+	if sample {
+		units := append(append([]string{}, corpusKeysMask2...), corpusValuesMask2...)
+		requireUnitsCovered(t, sampled, append(units, corpusSepsMask2...))
+	}
+	t.Logf("cases=%d sampled=%d compared=%d differed=%v violations=%v leaks=%v fragmentLeaks=%v", cases, len(sampled), compared, differed, violations, leaks, fragLeaks)
 	for name, v := range firstViolation {
 		t.Logf("first %s: %s", name, v)
 	}

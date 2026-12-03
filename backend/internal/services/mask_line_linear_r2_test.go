@@ -144,14 +144,54 @@ func sortStrings(s []string) {
 	}
 }
 
+// corpusSampleStride keeps every Nth corpus entry when no recording is
+// written or checked. With no recording a corpus test asserts only what holds
+// on its own (no panic, the line count), and the full corpus cost 60-93s of
+// the services package's -race budget (agent-os-v3e2). A recording compares
+// entry by entry, so WRITE and CHECK still run the whole corpus.
+const corpusSampleStride = 10
+
+// sampleCorpus is every corpusSampleStride-th entry of corpus. It fails if
+// the sample lost any of the units the corpus is built from, so a sample
+// that stopped reaching a masking rule cannot pass for coverage.
+func sampleCorpus(t *testing.T, corpus []string, units []string) []string {
+	t.Helper()
+	var out []string
+	for i := 0; i < len(corpus); i += corpusSampleStride {
+		out = append(out, corpus[i])
+	}
+	requireUnitsCovered(t, out, units)
+	return out
+}
+
+// requireUnitsCovered fails unless every unit shows in some sampled entry.
+func requireUnitsCovered(t *testing.T, sampled []string, units []string) {
+	t.Helper()
+	joined := strings.Join(sampled, "\n")
+	for _, u := range units {
+		require.Contains(t, joined, u, "the corpus sample lost a unit")
+	}
+}
+
 // With MASK_R2_WRITE=<file> it records every output; with
 // MASK_R2_CHECK=<file> (recorded before the change) every output must be
-// byte-for-byte the recorded one. With neither it only runs the corpus.
+// byte-for-byte the recorded one. With neither it runs a sample of the
+// corpus (sampleCorpus) through every path and needle set.
 func TestMaskSecrets_r2_SameAsBeforeOverCorpus(t *testing.T) {
+	// Not a TotalAlloc measurement (allocBytes), so it may overlap others.
+	t.Parallel()
 	writePath, checkPath := os.Getenv("MASK_R2_WRITE"), os.Getenv("MASK_R2_CHECK")
 	needles := append(growthNeedlesR2(), "SEKRITa1", "x(--a", "u:SEKRITd4@h")
+	corpus := corpusR2()
+	if writePath == "" && checkPath == "" {
+		units := append([]string{}, corpusValuesMask2...)
+		for _, u := range growthUnitsR2 {
+			units = append(units, u)
+		}
+		corpus = sampleCorpus(t, corpus, units)
+	}
 	var got []string
-	for _, text := range corpusR2() {
+	for _, text := range corpus {
 		for _, path := range []string{"docker-compose.yml", ".env", ""} {
 			for _, sec := range [][]string{nil, needles} {
 				out, n := MaskSecrets(text, path, sec)
