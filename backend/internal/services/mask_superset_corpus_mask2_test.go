@@ -21,9 +21,10 @@ import (
 // before those changes too, so it runs on both SHAs: with
 // MASK2_CORPUS_WRITE=<file> it records every output, and with
 // MASK2_CORPUS_CHECK=<file> (recorded on the base) it checks that each new
-// output hides a superset of the recorded one. With neither it checks the
-// invariants that hold on its own: MaskSecrets keeps the line count, and a
-// sensitive key's plain value never shows in compose output.
+// output hides a superset of the recorded one. With neither it checks only
+// what holds on its own: no masker panics, and MaskSecrets keeps the line
+// count, over a sample that reaches every statement the full corpus reaches
+// (see the test). The leak, fragment and superset checks need a recording.
 
 var corpusKeysMask2 = []string{
 	"TZ", "NOTES", "DB_PASSWORD", "API_TOKEN", "BACKUP", "JSONCFG", "export X",
@@ -67,19 +68,30 @@ func fragmentLeak75hd(base, got string) string {
 var corpusSepsMask2 = []string{"=", ": ", ":", " = "}
 
 func corpusEnvMask2(rng *rand.Rand) string {
+	env, _ := corpusEnvStatementsMask2(rng)
+	return env
+}
+
+// corpusEnvStatementsMask2 is corpusEnvMask2 plus the key, separator and
+// value of each statement it wrote, joined by "|". It draws from rng exactly
+// as corpusEnvMask2 always has, so recorded corpora stay valid.
+func corpusEnvStatementsMask2(rng *rand.Rand) (string, []string) {
 	var b strings.Builder
+	var stmts []string
 	for l := 1 + rng.Intn(6); l > 0; l-- {
 		for st := 1 + rng.Intn(2); st > 0; st-- {
 			if b.Len() > 0 && !strings.HasSuffix(b.String(), "\n") {
 				b.WriteString(" ")
 			}
-			b.WriteString(corpusKeysMask2[rng.Intn(len(corpusKeysMask2))])
-			b.WriteString(corpusSepsMask2[rng.Intn(len(corpusSepsMask2))])
-			b.WriteString(corpusValuesMask2[rng.Intn(len(corpusValuesMask2))])
+			k := corpusKeysMask2[rng.Intn(len(corpusKeysMask2))]
+			sep := corpusSepsMask2[rng.Intn(len(corpusSepsMask2))]
+			v := corpusValuesMask2[rng.Intn(len(corpusValuesMask2))]
+			b.WriteString(k + sep + v)
+			stmts = append(stmts, k+"|"+sep+"|"+v)
 		}
 		b.WriteString("\n")
 	}
-	return b.String()
+	return b.String(), stmts
 }
 
 // corpusOutputsMask2 is every masked view of one env file, by name.
@@ -119,11 +131,14 @@ func TestMaskCorpus_mask2_SupersetOfBase(t *testing.T) {
 	// Not a TotalAlloc measurement (allocBytes), so it may overlap others.
 	t.Parallel()
 	writePath, checkPath := os.Getenv("MASK2_CORPUS_WRITE"), os.Getenv("MASK2_CORPUS_CHECK")
-	// With no recording, every corpusSampleStride-th case (see sampleCorpus).
-	// Each case's env is still drawn, so the rng and the recorded corpus
-	// stay the same.
+	// With no recording the only real check is the line count, and it can
+	// break for one statement shape alone (rv-dm-v3e2 planted exactly that),
+	// so the sample is every corpusSampleStride-th case plus every case that
+	// holds a statement no kept case has yet. Every case is still drawn, so
+	// the rng and the recorded corpus stay the same.
 	sample := writePath == "" && checkPath == ""
-	var sampled []string
+	sampledStmts, allStmts := map[string]bool{}, map[string]bool{}
+	kept := 0
 	var base []corpusRecordMask2
 	if checkPath != "" {
 		f, err := os.Open(checkPath) //nolint:gosec // G304: a test fixture path from the person running it
@@ -151,12 +166,20 @@ func TestMaskCorpus_mask2_SupersetOfBase(t *testing.T) {
 	compared, differed, violations, leaks, fragLeaks := 0, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
 	firstViolation := map[string]string{}
 	for c := 0; c < cases; c++ {
-		env := corpusEnvMask2(rng)
+		env, stmts := corpusEnvStatementsMask2(rng)
 		if sample {
-			if c%corpusSampleStride != 0 {
+			keep := c%corpusSampleStride == 0
+			for _, st := range stmts {
+				allStmts[st] = true
+				keep = keep || !sampledStmts[st]
+			}
+			if !keep {
 				continue
 			}
-			sampled = append(sampled, env)
+			for _, st := range stmts {
+				sampledStmts[st] = true
+			}
+			kept++
 		}
 		out := corpusOutputsMask2(t, env)
 		for _, name := range []string{"maskEnv", "maskCompose", "maskText"} {
@@ -202,10 +225,11 @@ func TestMaskCorpus_mask2_SupersetOfBase(t *testing.T) {
 		}
 	}
 	if sample {
-		units := append(append([]string{}, corpusKeysMask2...), corpusValuesMask2...)
-		requireUnitsCovered(t, sampled, append(units, corpusSepsMask2...))
+		// Holds by construction; it fails if the keep rule above is weakened.
+		require.Len(t, sampledStmts, len(allStmts), "the sample lost a statement the full corpus reaches")
+		require.Len(t, allStmts, len(corpusKeysMask2)*len(corpusSepsMask2)*len(corpusValuesMask2), "control: the full corpus reaches every statement")
 	}
-	t.Logf("cases=%d sampled=%d compared=%d differed=%v violations=%v leaks=%v fragmentLeaks=%v", cases, len(sampled), compared, differed, violations, leaks, fragLeaks)
+	t.Logf("cases=%d sampled=%d statements=%d compared=%d differed=%v violations=%v leaks=%v fragmentLeaks=%v", cases, kept, len(sampledStmts), compared, differed, violations, leaks, fragLeaks)
 	for name, v := range firstViolation {
 		t.Logf("first %s: %s", name, v)
 	}
