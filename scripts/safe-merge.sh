@@ -311,7 +311,8 @@ cleanup() {
   [[ -z "$scratch" ]] || rm -rf -- "$scratch"
 }
 trap cleanup EXIT
-# Without these, bash killed by TERM skips the EXIT trap. exit runs it.
+# Explicit, not relied on: bash 5.2 already runs the EXIT trap on TERM
+# (probed 2026-12-03), so these only pin the exit codes and the behaviour.
 trap 'exit 130' INT
 trap 'exit 143' TERM
 scratch="$(mktemp -d)" || die "mktemp failed"
