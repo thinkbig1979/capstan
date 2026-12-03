@@ -70,8 +70,11 @@ reset; run 4 "$A" push success >"$work/fx/sha-$A.json"
 printf '{"jobs":[{"name":"Playwright backup-flow suite","conclusion":"success"}]}' >"$work/fx/jobs-4.json"
 check "a run missing the auth-session job refuses" 1 "$A"
 
-reset; run 5 "$A" push failure >"$work/fx/sha-$A.json"; jobs 5 success failure
-check "a failed run refuses" 1 "$A"
+reset; run 5 "$A" push failure >"$work/fx/sha-$A.json"; jobs 5 success success
+check "a failed run refuses even when every job says success" 1 "$A"
+
+reset; run 12 "$A" push success >"$work/fx/sha-$A.json"
+check "a run with no jobs refuses" 1 "$A"
 
 reset; run 6 "$A2" schedule success >"$work/fx/main.json"; jobs 6 success success
 check "a green nightly on another commit with the same tree passes" 0 "$A"

@@ -59,7 +59,9 @@ while read -r id head event; do
   jobs=$(gh api "repos/{owner}/{repo}/actions/runs/$id/jobs?per_page=100" \
     --jq '.jobs[] | "\(.conclusion)\t\(.name)"') || die "GitHub API error reading jobs of run $id"
   ok=1
-  if [ -z "$jobs" ] || command grep -qv $'^success\t' <<<"$jobs"; then
+  # An empty list reaches grep as one empty line, which is not success, so
+  # it refuses here and again in the required-jobs loop below.
+  if command grep -qv $'^success\t' <<<"$jobs"; then
     ok=0
   fi
   for want in "${REQUIRED_JOBS[@]}"; do

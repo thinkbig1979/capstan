@@ -131,18 +131,15 @@ const SKIP = /^\s*(import\b|export \* from|\/\/|\/?\*|package\b)/;
 const GO_LOG = /\b(log|slog|logger|logging)\.\w+\(/;
 const words = (s) => /[A-Za-z]{2,}/.test(s);
 export function textChanges(file, d) {
-  if (!d) return { changed: true, old: [] };
-  if (categorize(file) === 'help-docs') return { changed: true, old: [] };
+  if (!d || categorize(file) === 'help-docs') return true;
   const go = file.endsWith('.go') && !file.endsWith('_test.go'), fe = categorize(file) === 'frontend';
-  if (!go && !fe) return { changed: false, old: [] };
-  const old = [];
-  let changed = false;
+  if (!go && !fe) return false;
   for (const l of d.hunks.flatMap((h) => h.lines)) {
     let body = l.slice(1);
     if (SKIP.test(body) || (go && (GO_LOG.test(body) || /^\s*(\w+\s+)?"[^"]*"\s*$/.test(body)))) continue;
     const found = [];
     if (fe) {
-      body = body.replace(ATTR, '');
+      body = body.replace(ATTR, '').replace(/\b(cn|clsx|twMerge)\([^()]*\)/g, ''); // class lists are not text
       for (const m of body.matchAll(/>([^<>]*)</g)) if (words(m[1].replace(/\{[^{}]*\}/g, ''))) found.push(m[1]);
       const bare = body.replace(/\{[^{}]*\}/g, ' ');
       if (!/["'`<>=;(){}]/.test(bare) && words(bare)) found.push(bare);
@@ -151,11 +148,9 @@ export function textChanges(file, d) {
       const v = m[1] ?? m[2] ?? m[3];
       if (words(v) && !(go && m[3] !== undefined && /^\w+:"/.test(v))) found.push(v); // a Go struct tag is not text
     }
-    if (!found.length) continue;
-    changed = true;
-    if (l[0] === '-') old.push(...found.map((x) => x.trim()).filter((x) => x.length >= 4));
+    if (found.length) return true;
   }
-  return { changed, old };
+  return false;
 }
 
 // --- tree access (at a commit, or the working tree) ---------------------------
@@ -223,20 +218,17 @@ function goImporters(pkgDirs) {
 }
 
 // --- the plan -------------------------------------------------------------------
-export function plan({ files, diffs, tree, importers = goImporters, pinSweep = () => [] }) {
+export function plan({ files, diffs, tree, importers = goImporters }) {
   if (!files.length) throw new Error('no changed files');
   const cats = {}, widen = [], go = new Map(), feChanged = [], screens = new Set(), specs = new Set(), notes = [];
   let text = false, sharedFe = false, e2eFull = false;
-  const oldText = [];
   const goPkg = (dir) => go.get(dir) || go.set(dir, { all: false, tests: new Set(), why: new Set() }).get(dir);
 
   for (const f of files) {
     const c = categorize(f);
     (cats[c] ||= []).push(f);
     const d = diffs?.[f];
-    const t = textChanges(f, d);
-    if (t.changed) text = true;
-    oldText.push(...t.old);
+    if (textChanges(f, d)) text = true;
     if (c.startsWith('backend') || c === 'schema') {
       const dir = path.posix.dirname(f.startsWith('backend/internal/integrationtest/') ? 'backend/internal/integrationtest/x' : f);
       const p = goPkg(dir);
@@ -315,24 +307,10 @@ export function plan({ files, diffs, tree, importers = goImporters, pinSweep = (
     : { run: 'none', why: 'no screen touched' };
 
   if (text) notes.push('user-visible text changed: full unit suite once on rtest (§4 text exception, once RT-4 holds for capstan)');
-  const pins = text ? pinSweep([...new Set(oldText)]) : [];
   return {
-    categories: cats, widen, text, textPins: pins,
+    categories: cats, widen, text,
     go: goOut, goImporters: importerPkgs, vitest, untested, e2e, notes,
     guards: files.some((f) => /^(scripts\/|docs\/|README|CONTRIBUTING|backend\/)/.test(f)) ? ['bash scripts/check-docs.sh'] : [],
-  };
-}
-
-function pinSweepAt(rev) {
-  return (strings) => {
-    const hits = new Set();
-    for (const s of strings.slice(0, 50)) {
-      try {
-        git(['grep', '-l', '-F', '-e', s, rev || '--cached', '--', 'frontend/src/**/__tests__/**', 'frontend/src/**/*.test.ts*', 'backend/**/*_test.go', 'testing/'])
-          .split('\n').filter(Boolean).forEach((h) => hits.add(h.replace(/^[^:]+:(?=\w)/, '')));
-      } catch { /* exit 1 = no match */ }
-    }
-    return [...hits].sort();
   };
 }
 
@@ -346,7 +324,6 @@ function render(p) {
   if (p.untested.length) L.push(`  no vitest file imports: ${p.untested.join(', ')}`);
   L.push(`e2e: ${p.e2e.run}${p.e2e.specs ? ` (${p.e2e.specs.join(' ')})` : ''}`, `  ${p.e2e.why}`);
   L.push(`user-visible text: ${p.text ? 'yes' : 'no'}`);
-  if (p.textPins.length) L.push(`  tests pinning removed text: ${p.textPins.join(', ')}`);
   if (p.guards.length) L.push(`guards: ${p.guards.join('; ')}`);
   p.notes.forEach((n) => L.push(`note: ${n}`));
   return L.join('\n');
@@ -364,7 +341,7 @@ function main(argv) {
     diffs = parseDiff(git(['diff', '-U0', range]));
   }
   if (!files.length) { console.error('test-scope: no changed files'); process.exit(1); }
-  const p = plan({ files, diffs, tree: treeAt(rev), pinSweep: pinSweepAt(rev) });
+  const p = plan({ files, diffs, tree: treeAt(rev) });
   console.log(json ? JSON.stringify(p, null, 2) : render(p));
 }
 

@@ -54,15 +54,16 @@ test('changedTests: only Test funcs changed gives their names; a helper or var c
 test('textChanges: reviewer shapes count as text; pure markup does not', () => {
   const fe = 'frontend/src/components/A.tsx';
   const t = (...lines) => textChanges(fe, diffOf(fe, [['', ...lines]])[fe]);
-  assert.equal(t('+  <div className="flex gap-2">', "+import { x } from './y'").changed, false);
-  assert.equal(t('-  <Button className="p-1">Delete</Button>', '+  <Button className="p-1">Remove</Button>').changed, true, 'className beside text');
-  assert.deepEqual(t('-  <Button className="p-1">Delete</Button>').old, ['Delete']);
-  assert.equal(t('+            Remove this stack').changed, true, 'JSX text on its own line');
-  assert.equal(t('+  {count} stacks running').changed, true, 'text around an expression');
-  assert.equal(t('+  <button className="p-1" aria-label="Close dialog">').changed, true, 'aria-label beside className');
-  assert.deepEqual(t('-  <span>Next run in 5 minutes</span>').old, ['Next run in 5 minutes']);
+  assert.equal(t('+  <div className="flex gap-2">', "+import { x } from './y'"), false);
+  assert.equal(t('+  <div className={cn("flex gap-3", open && "ring-1")}>'), false, 'cn() class list');
+  assert.equal(t('+  const c = clsx("p-1 text-sm", x)'), false, 'clsx() class list');
+  assert.equal(t('-  <Button className="p-1">Delete</Button>', '+  <Button className="p-1">Remove</Button>'), true, 'className beside text');
+  assert.equal(t('+            Remove this stack'), true, 'JSX text on its own line');
+  assert.equal(t('+  {count} stacks running'), true, 'text around an expression');
+  assert.equal(t('+  <button className="p-1" aria-label="Close dialog">'), true, 'aria-label beside className');
+  assert.equal(t('-  <span>Next run in 5 minutes</span>'), true);
   const go = 'backend/internal/handlers/a.go';
-  const g = (...lines) => textChanges(go, diffOf(go, [['func f() {', ...lines]])[go]).changed;
+  const g = (...lines) => textChanges(go, diffOf(go, [['func f() {', ...lines]])[go]);
   assert.equal(g('+\treturn fmt.Errorf("stack not found: %w", err)'), true);
   assert.equal(g('+\t\tMsg: "stack is locked",'), true, 'Msg field');
   assert.equal(g('+\t\tReason: "busy",'), true, 'Reason field');
@@ -70,7 +71,7 @@ test('textChanges: reviewer shapes count as text; pure markup does not', () => {
   assert.equal(g('+\tslog.Info("stack locked", "id", id)'), false, 'log call');
   assert.equal(g('+\tName string `json:"name,omitempty"`'), false, 'struct tag');
   assert.equal(g('+\tx := y + 1'), false);
-  assert.equal(textChanges(fe, undefined).changed, true, 'no diff (--files) must assume text changed');
+  assert.equal(textChanges(fe, undefined), true, 'no diff (--files) must assume text changed');
 });
 
 test('plan: a changed non-test Go file runs its whole package; a test-only change runs just its tests', () => {
@@ -158,6 +159,24 @@ test('relatedTests: follows imports transitively, through the @/ alias', () => {
     'frontend/src/lib/__tests__/other.test.ts': "import x from '../other'",
   });
   assert.deepEqual(relatedTests(['frontend/src/lib/f.ts'], tree.files, tree.read), ['frontend/src/components/__tests__/C.test.tsx']);
+});
+
+test('relatedTests: a vi.mock() of a module and a directory index import both count', () => {
+  const tree = fakeTree({
+    'frontend/src/lib/api.ts': 'export const get = 1',
+    'frontend/src/types/index.ts': 'export type T = 1',
+    'frontend/src/__tests__/mocks.test.tsx': "vi.mock('@/lib/api', () => ({}))",
+    'frontend/src/__tests__/types.test.ts': "import type { T } from '@/types'",
+  });
+  assert.deepEqual(relatedTests(['frontend/src/lib/api.ts'], tree.files, tree.read), ['frontend/src/__tests__/mocks.test.tsx']);
+  assert.deepEqual(relatedTests(['frontend/src/types/index.ts'], tree.files, tree.read), ['frontend/src/__tests__/types.test.ts']);
+});
+
+test('plan: a docs change is the in-app help screen: help specs and text', () => {
+  const p = plan({ files: ['docs/help/dashboard.md'], diffs: null, tree: fakeTree({}) });
+  assert.equal(p.e2e.run, 'specs');
+  assert.deepEqual(p.e2e.specs, ['a11y.spec.ts', 'help.spec.ts']);
+  assert.equal(p.text, true);
 });
 
 test('paths git C-quotes (non-ASCII, a double quote) are read and classified', () => {
