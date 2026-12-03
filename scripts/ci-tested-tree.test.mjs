@@ -376,7 +376,32 @@ for (const [wf, spec] of Object.entries(WIRED)) {
   });
 }
 
-for (const wf of ['backend', 'frontend', 'docs', 'integration', 'e2e-backup', 'security']) {
+// Every workflow in the directory must carry the PR-only cancel shape, so a new
+// workflow (or one missed by a sweep) cannot hide. The only exemptions are
+// workflows that never run on a PR and must never be cancelled at all.
+const EXEMPT = {
+  // Release: tag push and dispatch only; §7.1 says release and publish
+  // workflows always run. It has no concurrency block, and must not get one
+  // that cancels.
+  'docker-publish': 'release workflow, no PR trigger',
+};
+const ALL_WORKFLOWS = fs
+  .readdirSync(WF_DIR)
+  .filter((f) => /\.ya?ml$/.test(f))
+  .map((f) => f.replace(/\.ya?ml$/, ''))
+  .sort();
+
+test('the concurrency list is derived from the directory and every exemption exists', () => {
+  assert.ok(ALL_WORKFLOWS.length >= 8, `only ${ALL_WORKFLOWS.length} workflows found in ${WF_DIR}`);
+  for (const wf of Object.keys(EXEMPT)) {
+    assert.ok(ALL_WORKFLOWS.includes(wf), `exempt workflow ${wf} no longer exists`);
+    const text = fs.readFileSync(path.join(WF_DIR, `${wf}.yml`), 'utf8');
+    assert.ok(!/cancel-in-progress/.test(text), `${wf} must never cancel`);
+    assert.ok(!/^\s*pull_request/m.test(text), `${wf} gained a PR trigger: give it the PR-only shape`);
+  }
+});
+
+for (const wf of ALL_WORKFLOWS.filter((w) => !(w in EXEMPT))) {
   test(`${wf}.yml: cancels only superseded PR runs, never a main push`, () => {
     const text = fs.readFileSync(path.join(WF_DIR, `${wf}.yml`), 'utf8');
     assert.match(text, /^ {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m);
