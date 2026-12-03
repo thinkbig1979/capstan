@@ -467,9 +467,11 @@ jobs:
 
   # Records the tree this PR run tested (agent-os-l5yo) once EVERY job `plan`
   # gates is green: a cancelled, skipped or failed run never vouches for a
-  # tree. Its own job, so the statuses:write token never reaches the jobs that
-  # run the repo's code. Same-repo PRs only: a fork PR's token cannot write a
-  # status. Non-fatal: if it cannot write, main just runs.
+  # tree. Its own job, so the statuses:write token stays out of the test jobs.
+  # record itself runs the PR's own copy of the script with that token, which
+  # is no escalation: a same-repo PR author already has write access, and fork
+  # PRs are excluded (their token cannot write a status anyway). Non-fatal: if
+  # it cannot write, main just runs.
   record:
     name: Record tested tree
     needs: [unit, race, lint]

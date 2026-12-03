@@ -72,6 +72,14 @@ jobs:
             // neutral/skipped are how path-filtered and advisory jobs report a
             // legitimate no-op. Only an actual bad conclusion should block.
             const OK = new Set(['success', 'skipped', 'neutral'])
+            // agent-os-l5yo: on main, Backend CI and Frontend CI skip these jobs
+            // when a PR already tested the identical tree, and the job that
+            // decides that is PLAN in the same workflow run (check suite). One
+            // of them skipped with no successful PLAN beside it skipped for some
+            // other reason, so it is no evidence: refuse. GATED must list every
+            // job PLAN gates (scripts/ci-tested-tree.test.mjs asserts it).
+            const PLAN = 'Main re-run plan'
+            const GATED = new Set(['Build, vet, and unit tests', 'Race detector', 'Lint (golangci-lint)', 'Lint, test, and build', 'Dead code (knip)', 'Dead exports (knip --production)'])
             const DEADLINE = Date.now() + 15 * 60 * 1000
 
             while (true) {
@@ -99,6 +107,17 @@ jobs:
                   `Refusing to publish ${context.ref} from a commit with failing checks:\n` +
                   bad.map(c => `  ✗ ${c.name}: ${c.conclusion}`).join('\n') +
                   `\n\nFix the failure (or re-run a flaky job) and re-push the tag.`)
+                return
+              }
+
+              const unvouched = relevant.filter(c =>
+                c.status === 'completed' && c.conclusion === 'skipped' && GATED.has(c.name) &&
+                !relevant.some(p => p.name === PLAN && p.status === 'completed' && p.conclusion === 'success' &&
+                  p.check_suite?.id != null && p.check_suite.id === c.check_suite?.id))
+              if (unvouched.length > 0) {
+                core.setFailed(
+                  `Refusing to publish ${context.ref}: tests skipped without a successful "${PLAN}" in the same run:\n` +
+                  unvouched.map(c => `  ✗ ${c.name}: skipped`).join('\n'))
                 return
               }
 

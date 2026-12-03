@@ -255,7 +255,9 @@ jobs:
 
   # Records the tree this PR run tested (agent-os-l5yo) once EVERY job `plan`
   # gates is green, the advisory knip jobs included: a knip red on the PR just
-  # means main runs. See backend.yml's `record` job for the reasoning.
+  # means main runs. Like backend.yml's `record`, it runs the PR's own copy of
+  # the script with statuses:write, which a same-repo author already has; fork
+  # PRs are excluded. See backend.yml's `record` job for the rest.
   record:
     name: Record tested tree
     needs: [frontend, knip, knip-production]

@@ -356,16 +356,28 @@ for (const [wf, spec] of Object.entries(WIRED)) {
       assert.equal(key(block, 'if'), GUARD, `${j} if`);
     }
 
+    // A gated job that may fail without failing (continue-on-error, at job or
+    // step level) reports success to record, so a red run would vouch.
+    for (const j of gated) {
+      assert.ok(!/continue-on-error/.test(jobs.get(j)), `${j} carries continue-on-error`);
+    }
+
     const rec = jobs.get('record');
     assert.ok(rec, 'no record job');
     assert.equal(key(rec, 'needs'), `[${spec.gated.join(', ')}]`);
-    const recIf = key(rec, 'if');
-    assert.ok(recIf.startsWith('${{ !cancelled() && '), recIf);
-    assert.ok(recIf.includes("github.event_name == 'pull_request'"), recIf);
-    assert.ok(recIf.includes('github.event.pull_request.head.repo.full_name == github.repository'), recIf);
-    for (const j of spec.gated) {
-      assert.ok(recIf.includes(`needs.${j}.result == 'success'`), `record if lacks ${j}`);
-    }
+    // Exact, so an `|| true` or a dropped clause cannot pass.
+    assert.equal(
+      key(rec, 'if'),
+      "${{ !cancelled() && github.event_name == 'pull_request' && " +
+        'github.event.pull_request.head.repo.full_name == github.repository && ' +
+        spec.gated.map((j) => `needs.${j}.result == 'success'`).join(' && ') +
+        ' }}',
+    );
+    // record's own write step may be non-fatal; nothing else in it.
+    assert.equal((rec.match(/continue-on-error/g) || []).length, 1, 'record continue-on-error count');
+    assert.match(rec, /^ {6}- name: Record the tested tree\n {8}continue-on-error: true$/m);
+    // The status must land on the PR head, which is where plan looks.
+    assert.match(rec, /^ {10}PR_HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}$/m);
     assert.match(rec, /statuses: write/);
     assert.match(rec, new RegExp(`record --context tested-tree/${wf}\\s*$`, 'm'));
 
@@ -412,3 +424,87 @@ for (const wf of ALL_WORKFLOWS.filter((w) => !(w in EXEMPT))) {
     assert.ok(!group.includes('github.ref'), group);
   });
 }
+
+// ---- release gate (docker-publish.yml verify-checks) ---------------------------
+// A tag on main publishes only when every check run on the commit is green.
+// After agent-os-l5yo a skipped test job is normal on main, so the gate
+// accepts a skipped GATED job only beside a successful plan job in the same
+// workflow run (check suite).
+
+const publishText = () => fs.readFileSync(path.join(WF_DIR, 'docker-publish.yml'), 'utf8');
+
+/** The gate's inline github-script body, de-indented. */
+function gateScript(text) {
+  const lines = text.split('\n');
+  const start = lines.findIndex((l) => /^ {10}script: \|\s*$/.test(l));
+  assert.ok(start >= 0, 'no script: | block');
+  const body = [];
+  for (const l of lines.slice(start + 1)) {
+    if (l.trim() !== '' && !l.startsWith(' '.repeat(12))) break;
+    body.push(l.slice(12));
+  }
+  return body.join('\n');
+}
+
+test('docker-publish GATED lists exactly the jobs plan gates, and PLAN is their plan job', () => {
+  const text = publishText();
+  const m = /^ +const GATED = new Set\(\[(.*)\]\)$/m.exec(text);
+  assert.ok(m, 'no GATED set');
+  const listed = [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]).sort();
+  const expected = [];
+  for (const [wf, spec] of Object.entries(WIRED)) {
+    const jobs = jobsOf(fs.readFileSync(path.join(WF_DIR, `${wf}.yml`), 'utf8'));
+    for (const j of spec.gated) expected.push(key(jobs.get(j), 'name'));
+    assert.equal(/^ +const PLAN = '(.*)'$/m.exec(text)?.[1], key(jobs.get('plan'), 'name'));
+  }
+  assert.deepEqual(listed, expected.sort());
+});
+
+async function runGate(checkRuns) {
+  const failed = [];
+  const core = { info() {}, setFailed: (m) => failed.push(m) };
+  const github = {
+    rest: { checks: { listForRef: 'listForRef' } },
+    paginate: async () => checkRuns,
+  };
+  const context = { eventName: 'push', repo: { owner: 'o', repo: 'r' }, sha: SHA, ref: 'refs/tags/v1.0.0' };
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+  await new AsyncFunction('github', 'context', 'core', gateScript(publishText()))(github, context, core);
+  return failed;
+}
+
+const run = (name, conclusion, suite) => ({ name, status: 'completed', conclusion, check_suite: { id: suite } });
+
+test('release gate: skipped tests beside a successful plan in the same run publish', async () => {
+  const failed = await runGate([
+    run('Main re-run plan', 'success', 1),
+    run('Build, vet, and unit tests', 'skipped', 1),
+    run('Race detector', 'skipped', 1),
+    run('Record tested tree', 'skipped', 1),
+    run('Docs structure and coverage gates', 'success', 2),
+  ]);
+  assert.deepEqual(failed, []);
+});
+
+test('release gate: a skipped gated job without that run\'s plan success is refused', async () => {
+  const cases = {
+    'no plan at all': [run('Race detector', 'skipped', 1)],
+    'plan in another run': [run('Main re-run plan', 'success', 2), run('Race detector', 'skipped', 1)],
+    'plan skipped': [run('Main re-run plan', 'skipped', 1), run('Race detector', 'skipped', 1)],
+    'plan failed': [run('Main re-run plan', 'failure', 1), run('Race detector', 'skipped', 1)],
+    'no suite ids': [
+      { name: 'Main re-run plan', status: 'completed', conclusion: 'success' },
+      { name: 'Race detector', status: 'completed', conclusion: 'skipped' },
+    ],
+  };
+  for (const [label, runs] of Object.entries(cases)) {
+    const failed = await runGate(runs);
+    assert.equal(failed.length, 1, label);
+    // A failed plan is already refused as a failing check; the rest by the skip rule.
+    assert.match(failed[0], label === 'plan failed' ? /Main re-run plan: failure/ : /Race detector: skipped/, label);
+  }
+});
+
+test('release gate: a skipped job that plan does not gate still passes as before', async () => {
+  assert.deepEqual(await runGate([run('Record tested tree', 'skipped', 1), run('X', 'success', 2)]), []);
+});
