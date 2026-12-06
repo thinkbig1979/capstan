@@ -29,6 +29,7 @@ var diskReadAllowlist = map[string]string{}
 // shape), and a package that has no such file yet, because this guard lives
 // in the package it guards.
 func TestSourceGuardsReadEmbeddedSources(t *testing.T) {
+	t.Parallel()
 	files, err := filepath.Glob("*_test.go")
 	if err != nil {
 		t.Fatal(err)

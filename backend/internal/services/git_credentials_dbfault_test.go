@@ -77,6 +77,7 @@ const (
 // GetDirectoryCredentials returns errdefs.ErrNotFound and execution falls through to
 // the settings block that both reads live in.
 func TestHiddenSettingsDB_ReachesTheSettingsReadInHTTPSCredentials(t *testing.T) {
+	t.Parallel()
 	db, hide, restore := hiddenSettingsDB(t)
 	require.NoError(t, db.SetSetting("git_https_token", xzoeStoredToken))
 	require.NoError(t, db.SetSetting("git_https_user", xzoeStoredUser))

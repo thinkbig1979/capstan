@@ -48,6 +48,7 @@ func qz9bFixture(t *testing.T) (*SchedulerService, string, func(key string) stri
 }
 
 func TestPerformScan_ScanResultKeysSavedTogether(t *testing.T) {
+	t.Parallel()
 	t.Run("fault on clearing the error leaves the scan time unchanged", func(t *testing.T) {
 		s, dataDir, get := qz9bFixture(t)
 		if _, err := koy9Raw(t, dataDir).Exec(`CREATE TRIGGER qz9b_fail_clear BEFORE INSERT ON settings

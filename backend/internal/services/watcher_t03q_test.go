@@ -26,6 +26,7 @@ func watchListHas(w *WatcherService, path string) bool {
 }
 
 func TestWatcherT03q_ComposeEditAtScanDepth2Rescans(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	app := filepath.Join(root, "team", "app")
 	require.NoError(t, os.MkdirAll(app, 0o755))
@@ -46,6 +47,7 @@ func TestWatcherT03q_ComposeEditAtScanDepth2Rescans(t *testing.T) {
 // A folder tree created at runtime (mkdir -p, a mv in, a clone) brings
 // subfolders that fire no events of their own once their parent is watched.
 func TestWatcherT03q_RuntimeTreeAtScanDepth2IsWatchedAndRegistered(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	w, s := newTestWatcher(t, root)
 	require.NoError(t, s.db.SetSetting("scan_depth", "2"))

@@ -130,6 +130,7 @@ func assertHidesSupersetMask2(t *testing.T, base, got, context string) {
 // Over a seeded corpus of URL fragments glued together, the new text hides a
 // superset of the old, and HasURLUserinfo answers true whenever the old did.
 func TestRedactURLUserinfoInText_caeh_SupersetOfWholeTokenPass(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(0xcae4)) //nolint:gosec // G404: a fixed seed keeps the corpus reproducible; nothing here is a secret
 	parts := []string{
 		"https://", "http://", "ftp://", "s3:", "rest:", "sftp:", "//",

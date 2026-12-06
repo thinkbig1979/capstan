@@ -25,6 +25,7 @@ func stackCount(t *testing.T, s *ScannerService) int {
 }
 
 func TestWatcher3uu8_RuntimeCreatedStackDirIsWatchedAndRescanned(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	w, scanner := newTestWatcher(t, root)
 	require.NoError(t, w.Start())
@@ -49,6 +50,7 @@ func TestWatcher3uu8_RuntimeCreatedStackDirIsWatchedAndRescanned(t *testing.T) {
 // A compose file written before the watcher has added the folder fires no
 // event the watcher can see, so adding the folder must also rescan it.
 func TestWatcher3uu8_ComposeWrittenBeforeTheFolderIsWatchedIsStillRegistered(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	w, scanner := newTestWatcher(t, root)
 	require.NoError(t, w.Start())

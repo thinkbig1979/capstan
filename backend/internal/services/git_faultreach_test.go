@@ -325,6 +325,7 @@ func TestPullVerified_PullFaultIsFailedNotSuccess(t *testing.T) {
 // lookup fails before any RestartVerified call, which is itself part of what
 // this pins — a non-nil docker must not be enough to claim a redeploy happened.
 func TestPullVerified_StackListFaultIsPartialNotSuccess(t *testing.T) {
+	t.Parallel()
 	origin := t.TempDir()
 	mustGit(t, origin, "init", "-q", "--bare", "-b", "main")
 

@@ -31,6 +31,7 @@ var execRunnerGrandchildCases = []struct {
 }
 
 func TestExecRunner_Run_GrandchildHoldingThePipeEndsAtTheContext(t *testing.T) {
+	t.Parallel()
 	const timeout = 300 * time.Millisecond
 	for _, tc := range execRunnerGrandchildCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -52,6 +53,7 @@ func TestExecRunner_Run_GrandchildHoldingThePipeEndsAtTheContext(t *testing.T) {
 }
 
 func TestExecRunner_Output_GrandchildHoldingThePipeEndsAtTheContext(t *testing.T) {
+	t.Parallel()
 	const timeout = 300 * time.Millisecond
 	for _, tc := range execRunnerGrandchildCases {
 		t.Run(tc.name, func(t *testing.T) {

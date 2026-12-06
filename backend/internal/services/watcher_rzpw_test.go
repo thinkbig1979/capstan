@@ -17,6 +17,7 @@ import (
 // Consumer: handleEvent, which rescanned only filepath.Dir(event.Name).
 
 func TestWatcherRzpw_SaveThroughLinkedComposeUpdatesTheLinkingStack(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	shared := filepath.Join(root, "shared")
 	s1 := filepath.Join(root, "s1")

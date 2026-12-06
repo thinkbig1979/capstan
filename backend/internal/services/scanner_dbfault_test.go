@@ -75,6 +75,7 @@ func hiddenSettingsDB(t *testing.T) (*database.DB, func(), func()) {
 // narrow (settings unreadable, directories healthy) and transient (the same
 // read succeeds again after restore).
 func TestHiddenSettingsDB_FaultsOnlyTheSettingsRead(t *testing.T) {
+	t.Parallel()
 	db, hide, restore := hiddenSettingsDB(t)
 	require.NoError(t, db.SetSetting("scan_depth", "2"))
 	require.NoError(t, db.UpsertDirectory(models.Directory{Path: "/probe/dir", Name: "dir", RootDir: "/probe"}))

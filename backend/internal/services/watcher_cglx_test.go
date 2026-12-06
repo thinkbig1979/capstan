@@ -32,6 +32,7 @@ func composeNamed(name string) []byte {
 }
 
 func TestWatcherCglx_RenamedStackFolderStaysWatched(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	a := filepath.Join(root, "a")
 	require.NoError(t, os.Mkdir(a, 0o755))

@@ -127,6 +127,7 @@ func g482CountLines(logs *bytes.Buffer, substr string) int {
 // different, non-ErrNoRows error — while the pre-fix predicate `err == nil` is
 // false in both cases and so cannot separate them.
 func TestGetStackByProjectName_PremiseFaultIsNotErrNoRows(t *testing.T) {
+	t.Parallel()
 	healthy := g482HealthyDB(t)
 	faulty := g482ClosedDB(t)
 
@@ -254,6 +255,7 @@ func TestResolveUpdateStrategy_ControlUnknownProjectTakesStandalonePath(t *testi
 // the switch replaced: no db, no project label, no service label. Each is
 // standalone, with no lookup and no error — byte-for-byte today's behaviour.
 func TestResolveUpdateStrategy_GuardsUnchanged(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		db      DashboardDB
@@ -285,6 +287,7 @@ func TestResolveUpdateStrategy_GuardsUnchanged(t *testing.T) {
 // refuse but must still discriminate: an absent row is (nil, nil), a fault is an
 // error carrying its cause.
 func TestLookupStackByProject_AbsenceIsNotAFault(t *testing.T) {
+	t.Parallel()
 	healthy := g482HealthyDB(t)
 
 	stack, err := lookupStackByProject(healthy, g482ProjectUnknown)

@@ -84,6 +84,7 @@ func TestStoreObservedStackStatus_Txqx(t *testing.T) {
 // The two strategy refusals must carry updateRefusedError, so the stores
 // above see them as refused, and must still unwrap to their cause.
 func TestUpdateRefusalIsTyped_Txqx(t *testing.T) {
+	t.Parallel()
 	paths := map[string]func(*DockerService, DashboardDB) truth.ActionResult{
 		"UpdateContainer": func(s *DockerService, db DashboardDB) truth.ActionResult {
 			_, ar := s.UpdateContainer(context.Background(), bx43ContainerID, db)

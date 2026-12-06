@@ -201,6 +201,7 @@ func yo9eCheck(t *testing.T, got *models.GitStatusResult, err error, want yo9eWa
 }
 
 func TestYo9eGitStatusContract(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not on PATH")
 	}

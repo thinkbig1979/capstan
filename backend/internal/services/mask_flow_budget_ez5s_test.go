@@ -36,6 +36,7 @@ func TestMaskSecrets_ez5s_LineAboveOverBudgetUnchanged(t *testing.T) {
 // shape holds no secret, so before the budget nothing on it was masked,
 // and one unit more is the first line masked.
 func TestMaskSecrets_ez5s_JustUnderBudgetUnchanged(t *testing.T) {
+	t.Parallel()
 	first := 0
 	for k := 1; k <= 200 && first == 0; k++ {
 		line := strings.Repeat(ez5sUnit, k)

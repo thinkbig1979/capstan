@@ -53,6 +53,7 @@ func TestBackupScheduler_AfterCloseStaysStopped_z91e30(t *testing.T) {
 // is released. That is what makes Restart's stop and start one transition: a
 // call that skipped the lock could land between its halves.
 func TestBackupScheduler_LifecycleCallsTakeTheLifecycleLock_z91e30(t *testing.T) {
+	t.Parallel()
 	ops := map[string]func(*BackupSchedulerService, DailySchedule){
 		"Start":          func(s *BackupSchedulerService, _ DailySchedule) { s.Start(time.Minute) },
 		"StartScheduled": func(s *BackupSchedulerService, d DailySchedule) { s.StartScheduled(d) },
@@ -118,6 +119,7 @@ func TestDockerCleanupScheduler_AfterCloseStaysStopped_z91e30(t *testing.T) {
 }
 
 func TestDockerCleanupScheduler_LifecycleCallsTakeTheLifecycleLock_z91e30(t *testing.T) {
+	t.Parallel()
 	ops := map[string]func(*DockerCleanupSchedulerService){
 		"Start":           func(s *DockerCleanupSchedulerService) { s.Start(time.Hour) },
 		"StartFromPolicy": func(s *DockerCleanupSchedulerService) { s.StartFromPolicy() },

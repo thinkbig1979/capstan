@@ -46,6 +46,7 @@ func TestRedactURLUserinfo_h4ts_BeyondDepthFailsClosed(t *testing.T) {
 // Up to maxRepoPrefixDepth prefixes the output is exactly the unbounded
 // walk's (the code before agent-os-h4ts); deeper, it hides a superset of it.
 func TestRedactURLUserinfo_h4ts_SameAsUnboundedWalkWithinDepth(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(0x4475)) //nolint:gosec // G404: a fixed seed keeps the corpus reproducible; nothing here is a secret
 	prefixes := []string{"rest:", "s3:", "sftp:", "rclone:", "REST:", " rest:", "b2:"}
 	tails := []string{
