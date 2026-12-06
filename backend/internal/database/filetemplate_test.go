@@ -157,9 +157,9 @@ func TestFileTemplate_TemplateHoldsNoCiphertext(t *testing.T) {
 // ":memory:" is never a directory to seed: without the guard a fixture would
 // write ./:memory:/capstan.db next to the test (rv-dm-v3e2c3 L2).
 func TestFileTemplate_MemoryIsNotADirectory(t *testing.T) {
-	_, err := os.Stat(":memory:")
-	require.ErrorIs(t, err, os.ErrNotExist, "precondition: no ./:memory: before the test; a stale one (gitignored) is left by an older run, remove it")
-	t.Cleanup(func() { _ = os.RemoveAll(":memory:") })
+	// A fresh working directory: a defect then leaves nothing in the package
+	// directory, and no leftover from an older run can mask or fail this.
+	t.Chdir(t.TempDir())
 
 	db, err := NewWithMigrations(":memory:")
 	require.NoError(t, err)
