@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/thinkbig1979/capstan/backend/internal/errdefs"
@@ -156,6 +157,27 @@ func NewWithMigrations(dataDir string) (*DB, error) {
 }
 
 func NewWithMigrationsAndEncryptor(dataDir string, encryptor TokenEncryptor) (*DB, error) {
+	return newWithMigrations(dataDir, encryptor, useFileTemplate())
+}
+
+// useFileTemplate is true only in a binary built by "go test": a fresh
+// on-disk test fixture then starts as a copy of the migrated template instead
+// of migrating in place, which cost about 0.5s per fixture under -race
+// (agent-os-v3e2). A binary built by "go build", production included, always
+// migrates in place; TestFileTemplate_NotUsedOutsideGoTest runs one to prove it.
+func useFileTemplate() bool {
+	return testing.Testing()
+}
+
+// newWithMigrations is NewWithMigrationsAndEncryptor with the on-disk
+// template decided by the caller, so tests can still build the in-place
+// reference the template is checked against.
+func newWithMigrations(dataDir string, encryptor TokenEncryptor, fileTemplate bool) (*DB, error) {
+	if fileTemplate && dataDir != ":memory:" {
+		if err := seedFileFromTemplate(dataDir); err != nil {
+			return nil, err
+		}
+	}
 	db, err := NewWithEncryptor(dataDir, encryptor)
 	if err != nil {
 		return nil, err
@@ -267,8 +289,8 @@ func notFound(err error, kind, key string) error {
 // this copy, which put the services and handlers test packages past CI's
 // race budget (agent-os-v3e2). A clone still runs RunMigrations, which then
 // finds nothing to apply, and every step after it, so a stale or partial
-// template is completed rather than trusted. On-disk databases always
-// migrate in place.
+// template is completed rather than trusted. Fresh on-disk databases get a
+// copy too, but only under "go test" (useFileTemplate, seedFileFromTemplate).
 //
 // Only the bytes are kept: a *DB built here may sit inside a synctest bubble
 // (the first caller decides), and its goroutines and channels must not
@@ -338,4 +360,31 @@ func serializeMain(db *DB) ([]byte, error) {
 		err = errors.New("serialized :memory: template is empty")
 	}
 	return buf, err
+}
+
+// seedFileFromTemplate writes the migrated template to dataDir/capstan.db
+// when no database file is there yet; an existing file is left alone, so a
+// reopened fixture keeps its data and migrates in place. The template's
+// serialized bytes are already an SQLite file image, so they are written as
+// they are: VACUUM INTO would bump the schema cookie and the backup API
+// rewrites it, and either would make the copy differ from an in-place
+// migration.
+func seedFileFromTemplate(dataDir string) error {
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		return err
+	}
+	dbPath := dataDir + "/capstan.db"
+	if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	buf, err := migratedMemTemplate()
+	if err != nil {
+		return err
+	}
+	// 0644 is the mode SQLite gives a file it creates. Not under a stack
+	// directory, and only a go test binary reaches here (useFileTemplate).
+	if err := os.WriteFile(dbPath, buf, 0o644); err != nil { //nolint:forbidigo,gosec // a fresh test fixture file, see above
+		return fmt.Errorf("write the file template to %s: %w", dbPath, err)
+	}
+	return nil
 }

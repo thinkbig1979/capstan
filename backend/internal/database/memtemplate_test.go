@@ -63,25 +63,32 @@ func dumpDB(t *testing.T, db *DB) []string {
 	return out
 }
 
-// A ":memory:" database is now a copy of a migrated template (agent-os-v3e2).
-// It must be the database the real path builds: an on-disk database migrates
-// in place, so it is the reference, under both encryptors.
+// A ":memory:" database, and under go test a fresh on-disk one, is a copy
+// of a migrated template (agent-os-v3e2). Both must be the database the real
+// path builds: an on-disk database migrated in place (newWithMigrations with
+// fileTemplate false, the production path) is the reference, under both
+// encryptors. This is also the one test that runs the FULL migration chain
+// in place on a fresh file on every "go test ./internal/database".
 func TestMemTemplate_CloneEqualsInPlaceMigration(t *testing.T) {
 	for name, enc := range map[string]TokenEncryptor{
 		"noEncryptor": noEncryptor{},
 		"aes-gcm":     newTestEncryptor(t, "memtemplate-v3e2-secret"),
 	} {
 		t.Run(name, func(t *testing.T) {
-			disk, err := NewWithMigrationsAndEncryptor(t.TempDir(), enc)
+			inPlace, err := newWithMigrations(t.TempDir(), enc, false)
 			require.NoError(t, err)
-			defer disk.Close()
+			defer inPlace.Close()
 			mem, err := NewWithMigrationsAndEncryptor(":memory:", enc)
 			require.NoError(t, err)
 			defer mem.Close()
+			file, err := NewWithMigrationsAndEncryptor(t.TempDir(), enc)
+			require.NoError(t, err)
+			defer file.Close()
 
-			want, got := dumpDB(t, disk), dumpDB(t, mem)
+			want := dumpDB(t, inPlace)
 			require.Contains(t, strings.Join(want, "\n"), "schema table settings ", "control: the dump reads the schema")
-			require.Equal(t, want, got)
+			require.Equal(t, want, dumpDB(t, mem), ":memory: clone")
+			require.Equal(t, want, dumpDB(t, file), "on-disk clone")
 		})
 	}
 }
