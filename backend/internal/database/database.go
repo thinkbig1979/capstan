@@ -106,7 +106,7 @@ func NewWithEncryptor(dataDir string, encryptor TokenEncryptor) (*DB, error) {
 		if err := os.MkdirAll(dataDir, 0755); err != nil {
 			return nil, err
 		}
-		dbPath = dataDir + "/capstan.db"
+		dbPath = dbFilePath(dataDir)
 	}
 
 	// foreign_keys and busy_timeout are connection-scoped SQLite pragmas: a
@@ -373,18 +373,33 @@ func seedFileFromTemplate(dataDir string) error {
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
 		return err
 	}
-	dbPath := dataDir + "/capstan.db"
-	if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
 	buf, err := migratedMemTemplate()
 	if err != nil {
 		return err
 	}
-	// 0644 is the mode SQLite gives a file it creates. Not under a stack
+	dbPath := dbFilePath(dataDir)
+	// O_EXCL: an existing file, whoever made it and whenever, is kept as it
+	// is. 0644 is the mode SQLite gives a file it creates. Not under a stack
 	// directory, and only a go test binary reaches here (useFileTemplate).
-	if err := os.WriteFile(dbPath, buf, 0o644); err != nil { //nolint:forbidigo,gosec // a fresh test fixture file, see above
-		return fmt.Errorf("write the file template to %s: %w", dbPath, err)
+	f, err := os.OpenFile(dbPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:forbidigo,gosec // a fresh test fixture file, see above
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("create the file template at %s: %w", dbPath, err)
+	}
+	_, werr := f.Write(buf)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		_ = os.Remove(dbPath)
+		return fmt.Errorf("write the file template to %s: %w", dbPath, werr)
 	}
 	return nil
+}
+
+// dbFilePath is where a data directory keeps its database.
+func dbFilePath(dataDir string) string {
+	return dataDir + "/capstan.db"
 }
