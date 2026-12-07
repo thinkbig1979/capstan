@@ -590,7 +590,7 @@ func TestTypedSettingHelpers_RefuseOnUnreadableDB(t *testing.T) {
 	})
 
 	t.Run("resolveStringSetting", func(t *testing.T) {
-		got, err := resolveStringSetting(broken, "backup_schedule_mode", "scheduled", ScheduleModeInterval)
+		got, err := resolveStringSetting(broken, "backup_schedule_time", "05:00", DefaultScheduleTime)
 		if err == nil {
 			t.Fatalf("resolveStringSetting returned no error on an unreadable database; got %q", got)
 		}
@@ -638,12 +638,12 @@ func TestTypedSettingHelpers_AbsentRowKeepsFallbackChain(t *testing.T) {
 	})
 
 	t.Run("resolveStringSetting/default", func(t *testing.T) {
-		got, err := resolveStringSetting(healthy, "backup_schedule_mode", "", ScheduleModeInterval)
+		got, err := resolveStringSetting(healthy, "backup_schedule_time", "", DefaultScheduleTime)
 		if err != nil {
 			t.Fatalf("absent row must not be an error: %v", err)
 		}
-		if got != ScheduleModeInterval {
-			t.Fatalf("resolveStringSetting = %q; want %q", got, ScheduleModeInterval)
+		if got != DefaultScheduleTime {
+			t.Fatalf("resolveStringSetting = %q; want %q", got, DefaultScheduleTime)
 		}
 	})
 

@@ -10,8 +10,8 @@ import type { Draft } from './types'
  */
 function scheduleFields(s: BackupSettings) {
   return {
-    scheduleMode: s.scheduleMode ?? 'interval',
-    scheduleTime: s.scheduleTime ?? '03:00',
+    scheduleEnabled: s.scheduleEnabled ?? false,
+    scheduleTime: s.scheduleTime ?? '02:00',
     scheduleDays: s.scheduleDays ?? [0, 1, 2, 3, 4, 5, 6],
   }
 }
@@ -27,9 +27,9 @@ function sameDays(a: number[], b: number[]): boolean {
 }
 
 /**
- * True while a numeric field is empty. An empty field is not 0 (0 disables the
- * schedule or keeps no snapshots), so Save is blocked until it is filled
- * (agent-os-z91e.15). buildPayload also skips a null field, as a second guard.
+ * True while a numeric field is empty. An empty field is not 0 (0 keeps no
+ * snapshots), so Save is blocked until it is filled (agent-os-z91e.15).
+ * buildPayload also skips a null field, as a second guard.
  */
 export function hasInvalidFields(draft: Draft): boolean {
   return (
@@ -37,7 +37,6 @@ export function hasInvalidFields(draft: Draft): boolean {
     draft.keepWeekly === null ||
     draft.keepMonthly === null ||
     draft.keepYearly === null ||
-    draft.scheduleIntervalMinutes === null ||
     draft.rcloneTransfers === null
   )
 }
@@ -58,12 +57,7 @@ export function buildPayload(
   if (draft.keepMonthly !== null && draft.keepMonthly !== remote.keepMonthly) payload.keepMonthly = draft.keepMonthly
   if (draft.keepYearly !== null && draft.keepYearly !== remote.keepYearly) payload.keepYearly = draft.keepYearly
   if (draft.autoPrune !== remote.autoPrune) payload.autoPrune = draft.autoPrune
-  if (
-    draft.scheduleIntervalMinutes !== null &&
-    draft.scheduleIntervalMinutes !== remote.scheduleIntervalMinutes
-  )
-    payload.scheduleIntervalMinutes = draft.scheduleIntervalMinutes
-  if (draft.scheduleMode !== schedule.scheduleMode) payload.scheduleMode = draft.scheduleMode
+  if (draft.scheduleEnabled !== schedule.scheduleEnabled) payload.scheduleEnabled = draft.scheduleEnabled
   if (draft.scheduleTime !== schedule.scheduleTime) payload.scheduleTime = draft.scheduleTime
   if (!sameDays(draft.scheduleDays, schedule.scheduleDays)) payload.scheduleDays = draft.scheduleDays
   if (draft.syncAfterBackup !== remote.syncAfterBackup) payload.syncAfterBackup = draft.syncAfterBackup
@@ -84,7 +78,6 @@ export function toDraft(s: BackupSettings): Draft {
     keepMonthly: s.keepMonthly,
     keepYearly: s.keepYearly,
     autoPrune: s.autoPrune,
-    scheduleIntervalMinutes: s.scheduleIntervalMinutes,
     ...scheduleFields(s),
     serverTimezone: s.serverTimezone ?? 'UTC',
     serverTimeOffset: s.serverTimeOffset ?? '+00:00',

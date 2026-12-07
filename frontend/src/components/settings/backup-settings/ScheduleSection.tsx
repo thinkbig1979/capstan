@@ -1,8 +1,7 @@
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { HelpHint } from '@/components/ui/help-hint'
-import { NumericField } from '../NumericField'
-import { ScheduleModeFields } from '../ScheduleModeFields'
+import { ScheduleTimeDaysFields } from '../ScheduleModeFields'
 import type { Draft } from './types'
 
 interface ScheduleSectionProps {
@@ -15,33 +14,31 @@ export function ScheduleSection({ draft, onChange }: ScheduleSectionProps) {
     <div className="space-y-4 pt-4 border-t">
       <h3 className="text-lg font-medium">Backup schedule</h3>
 
-      <ScheduleModeFields
-        idPrefix="backup-schedule"
-        mode={draft.scheduleMode}
-        onModeChange={(mode) => onChange('scheduleMode', mode)}
-        time={draft.scheduleTime}
-        onTimeChange={(time) => onChange('scheduleTime', time)}
-        days={draft.scheduleDays}
-        onDaysChange={(days) => onChange('scheduleDays', days)}
-        serverTimezone={draft.serverTimezone}
-        serverTimeOffset={draft.serverTimeOffset}
-        intervalLabel="Interval (minutes)"
-        intervalControl={
-          <>
-            {/* id must match `${idPrefix}-interval`, the htmlFor of intervalLabel. */}
-            <NumericField
-              id="backup-schedule-interval"
-              min={0}
-              value={draft.scheduleIntervalMinutes}
-              onValueChange={(v) => onChange('scheduleIntervalMinutes', v)}
-              className="max-w-xs"
-            />
-            <p className="text-xs text-muted-foreground">
-              How often to run scheduled backups. <strong>0</strong> disables scheduled backups.
-            </p>
-          </>
-        }
-      />
+      <div className="flex items-center gap-3">
+        <Switch
+          id="backup-schedule-enabled"
+          checked={draft.scheduleEnabled}
+          onCheckedChange={(v) => onChange('scheduleEnabled', v)}
+        />
+        <div>
+          <Label htmlFor="backup-schedule-enabled">Run scheduled backups</Label>
+          <p className="text-xs text-muted-foreground">
+            Back up every stack that has backups turned on, at a set time on the days you choose.
+          </p>
+        </div>
+      </div>
+
+      {draft.scheduleEnabled && (
+        <ScheduleTimeDaysFields
+          idPrefix="backup-schedule"
+          time={draft.scheduleTime}
+          onTimeChange={(time) => onChange('scheduleTime', time)}
+          days={draft.scheduleDays}
+          onDaysChange={(days) => onChange('scheduleDays', days)}
+          serverTimezone={draft.serverTimezone}
+          serverTimeOffset={draft.serverTimeOffset}
+        />
+      )}
 
       <div className="flex items-center gap-3">
         <Switch

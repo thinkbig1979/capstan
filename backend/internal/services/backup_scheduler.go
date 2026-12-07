@@ -42,33 +42,32 @@ type BackupSchedulerService struct {
 	db     *database.DB
 	logger *slog.Logger
 
-	// lifecycleMu serialises Start, StartScheduled, Stop, Restart and Close, so
-	// Restart's stop-then-start is one transition and no other lands between its
-	// halves (agent-os-z91e.30, the shape agent-os-z91e.5 gave SchedulerService).
+	// lifecycleMu serialises StartScheduled, Stop and Close, so a restart's
+	// stop-then-start is one transition and no other lands between its halves
+	// (agent-os-z91e.30, the shape agent-os-z91e.5 gave SchedulerService).
 	// Separate from mu on purpose: Stop holds it across its up-to-10s wait for an
 	// in-flight cycle, and the tick, timer and cycle goroutines take mu but never
 	// lifecycleMu, so that wait cannot deadlock against them. Order: lifecycleMu
 	// before mu, never the reverse.
 	lifecycleMu sync.Mutex
 	// closed is the terminal latch set by Close at process shutdown. Once set,
-	// Start, StartScheduled and Restart refuse, so a settings save still being
+	// StartScheduled refuses, so a settings save still being
 	// served during shutdown cannot re-arm the scheduler. Guarded by
 	// lifecycleMu; nothing clears it, it ends with the process.
 	closed bool
 
-	mu     sync.Mutex
-	ticker *time.Ticker
-	timer  *time.Timer // scheduled mode; nil in interval mode
-	// nextFire is the wall-clock instant the scheduled-mode timer is currently
-	// working towards. It is NOT the timer's own deadline: the timer is armed
-	// for at most scheduledWakeInterval at a time (see that constant), so the
-	// two only coincide within the last minute. Zero in interval mode.
+	mu    sync.Mutex
+	timer *time.Timer // nil while stopped
+	// nextFire is the wall-clock instant the timer is currently working
+	// towards. It is NOT the timer's own deadline: the timer is armed for at
+	// most scheduledWakeInterval at a time (see that constant), so the two
+	// only coincide within the last minute. Zero while stopped.
 	nextFire time.Time
 	done     chan struct{}
 	running  bool // single-flight guard: true while a cycle is executing
 	// stopped is set under mu by stopLocked before Close ever calls s.wg.Wait(), and
 	// checked under the same mu by the tick handler before it calls
-	// s.wg.Add(1). Without this, Add (called from the ticker goroutine,
+	// s.wg.Add(1). Without this, Add (called from the timer goroutine,
 	// outside of any lock Close also takes before its own Wait) is
 	// unsynchronized with Stop's Wait from the race detector's point of view:
 	// sync.WaitGroup deliberately instruments Add's first-increment and
@@ -97,7 +96,7 @@ func NewBackupScheduler(runner backupRunner, db *database.DB, logger *slog.Logge
 		logger = slog.Default()
 	}
 	// Created once and cancelled only by Close: a schedule save restarts the
-	// ticker, and the cycle it may interrupt was started legitimately (agent-os-xjl4).
+	// timer, and the cycle it may interrupt was started legitimately (agent-os-xjl4).
 	//nolint:gosec // stored on the struct as parentCancel; called by Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	return &BackupSchedulerService{
@@ -107,18 +106,6 @@ func NewBackupScheduler(runner backupRunner, db *database.DB, logger *slog.Logge
 		parentCtx:    ctx,
 		parentCancel: cancel,
 	}
-}
-
-// Start starts the scheduler at the given interval. If the scheduler is
-// already running it is stopped first (equivalent to Restart). Mirrors
-// SchedulerService.Start exactly.
-func (s *BackupSchedulerService) Start(interval time.Duration) {
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-	if s.refuseIfClosed("Start") {
-		return
-	}
-	s.startLocked(interval)
 }
 
 // refuseIfClosed reports whether Close has latched the scheduler shut, logging
@@ -131,70 +118,10 @@ func (s *BackupSchedulerService) refuseIfClosed(op string) bool {
 	return true
 }
 
-// startLocked arms the interval ticker. The caller holds lifecycleMu.
-func (s *BackupSchedulerService) startLocked(interval time.Duration) {
-	// The first fire waits for the instant NextRunAt reports, not one full
-	// interval from now: counting from process start meant restarting more
-	// often than the interval starved backups entirely (agent-os-dg04). A read
-	// or parse fault falls back to a full interval; NextRunAt reports it.
-	now := time.Now()
-	next, _, _, nextErr := nextIntervalRun(s.db, interval, now)
-	if nextErr != nil {
-		s.logger.Warn("Could not read the last backup run; the first backup waits a full interval", "error", nextErr)
-	}
-	firstDelay := min(max(next.Sub(now), 0), interval)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	done, parentCtx := s.resetLocked()
-
-	s.ticker = time.NewTicker(interval)
-	// Capture the ticker as a local too, so the goroutine does not race with
-	// Stop() zeroing struct fields.
-	ticker := s.ticker
-
-	// Only an earlier first fire needs its own timer. At a full interval the
-	// ticker's own first tick is the same instant, and arming both would fire
-	// twice. A nil channel is never selected.
-	var first *time.Timer
-	var firstC <-chan time.Time
-	if firstDelay < interval {
-		first = time.NewTimer(firstDelay)
-		firstC = first.C
-	}
-
-	go func() {
-		s.logger.Info("Backup scheduler started", "interval", interval, "first_run_in", firstDelay)
-		for {
-			select {
-			case <-firstC:
-				s.beginCycle(parentCtx)
-				// Later ticks count from this fire.
-				ticker.Reset(interval)
-				firstC = nil
-			case <-ticker.C:
-				s.beginCycle(parentCtx)
-			case <-done:
-				if first != nil {
-					first.Stop()
-				}
-				s.logger.Info("Backup scheduler stopped")
-				return
-			}
-		}
-	}()
-}
-
-// StartScheduled starts the scheduler in fixed wall-clock mode: it fires at
-// sched's time of day on sched's weekdays, in the server's local zone, instead
-// of every N minutes from process start. Like Start, calling it while the
-// scheduler is running restarts it.
-//
-// There is no catch-up. If the process was down at a scheduled instant that
-// run is simply missed and the next slot is used, which is what an operator
-// expects from "back up at 02:00" and avoids a restart storm firing a backup
-// immediately after every deploy.
+// StartScheduled starts the scheduler: it fires at sched's time of day on
+// sched's weekdays, in the server's local zone. Calling it while the scheduler
+// is running restarts it. dailyTimer.run says why a missed slot is not caught
+// up.
 func (s *BackupSchedulerService) StartScheduled(sched DailySchedule) {
 	next, ok := sched.NextAfter(time.Now())
 	if !ok { // arm-refusal-ok: unreachable from production, ParseDailySchedule and ParseWeekdays reject an empty day list (see below)
@@ -234,59 +161,93 @@ func (s *BackupSchedulerService) startScheduledLocked(sched DailySchedule, next 
 	s.nextFire = next
 	// Armed short deliberately; see scheduledWakeInterval.
 	s.timer = time.NewTimer(armDurationFor(next, time.Now()))
-	timer := s.timer
 
-	go func() {
-		s.logger.Info("Backup scheduler started",
-			"mode", ScheduleModeScheduled,
-			"time", sched.FormatTime(),
-			"days", sched.FormatDays(),
-			"next_run", next,
-		)
-		for {
-			select {
-			case <-timer.C:
-				now := time.Now()
-				if now.Before(next) {
-					// A capped wake, not the scheduled instant. Re-arm against
-					// the wall clock, which is the whole point of capping.
-					timer.Reset(armDurationFor(next, now))
-					continue
-				}
-
-				s.beginCycle(parentCtx)
-
-				// Advance past the instant just handled whether or not a cycle
-				// actually started: a fire skipped by the single-flight guard
-				// waits for the next slot rather than retrying a minute later.
-				following, stillOK := sched.NextAfter(now)
-				if !stillOK {
-					s.logger.Error("Backup scheduler stopping: schedule selects no weekdays")
-					return
-				}
-				next = following
-				s.mu.Lock()
-				s.nextFire = next
-				s.mu.Unlock()
-				timer.Reset(armDurationFor(next, time.Now()))
-			case <-done:
-				// Drain the captured timer on the way out. Stop() already
-				// called Stop on it under mu; doing the drain here rather than
-				// there keeps the only receive on timer.C in this goroutine.
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				s.logger.Info("Backup scheduler stopped")
-				return
-			}
-		}
-	}()
+	s.logger.Info("Backup scheduler started",
+		"time", sched.FormatTime(),
+		"days", sched.FormatDays(),
+		"next_run", next,
+	)
+	go dailyTimer{
+		name:  "Backup",
+		sched: sched,
+		timer: s.timer,
+		done:  done,
+		fire:  func() { s.beginCycle(parentCtx) },
+		advanced: func(following time.Time) {
+			s.mu.Lock()
+			s.nextFire = following
+			s.mu.Unlock()
+		},
+		logger: s.logger,
+	}.run(next)
 }
 
-// armDurationFor returns how long to arm the scheduled-mode timer for: the
+// dailyTimer is the wait loop behind both set-time schedulers, backup and
+// Docker cleanup (agent-os-27xld): it wakes at most every
+// scheduledWakeInterval, fires once the wall clock reaches the next scheduled
+// instant, then advances to the one after. Every field is captured when the
+// scheduler is armed, so the loop never reads the struct fields Stop zeroes.
+type dailyTimer struct {
+	name  string // "Backup" or "Docker cleanup", for the log lines
+	sched DailySchedule
+	timer *time.Timer
+	done  <-chan struct{}
+	// fire starts one cycle. It is the scheduler's own single-flight guard,
+	// so a fire that lands on a running cycle is skipped there.
+	fire func()
+	// advanced is told each new instant the loop works towards.
+	advanced func(next time.Time)
+	logger   *slog.Logger
+}
+
+// run waits for next, then for every following slot, until done closes.
+//
+// There is no catch-up. If the process was down at a scheduled instant that
+// run is simply missed and the next slot is used, which is what an operator
+// expects from "back up at 02:00" and avoids a restart storm firing a run
+// immediately after every deploy.
+func (d dailyTimer) run(next time.Time) {
+	for {
+		select {
+		case <-d.timer.C:
+			now := time.Now()
+			if now.Before(next) {
+				// A capped wake, not the scheduled instant. Re-arm against
+				// the wall clock, which is the whole point of capping.
+				d.timer.Reset(armDurationFor(next, now))
+				continue
+			}
+
+			d.fire()
+
+			// Advance past the instant just handled whether or not a cycle
+			// actually started: a fire skipped by the single-flight guard
+			// waits for the next slot rather than retrying a minute later.
+			following, stillOK := d.sched.NextAfter(now)
+			if !stillOK {
+				d.logger.Error(d.name + " scheduler stopping: schedule selects no weekdays")
+				return
+			}
+			next = following
+			d.advanced(next)
+			d.timer.Reset(armDurationFor(next, time.Now()))
+		case <-d.done:
+			// Drain the captured timer on the way out. Stop() already
+			// called Stop on it under mu; doing the drain here rather than
+			// there keeps the only receive on timer.C in this goroutine.
+			if !d.timer.Stop() {
+				select {
+				case <-d.timer.C:
+				default:
+				}
+			}
+			d.logger.Info(d.name + " scheduler stopped")
+			return
+		}
+	}
+}
+
+// armDurationFor returns how long to arm the schedule timer for: the
 // time remaining until next, capped at scheduledWakeInterval and floored at
 // zero so an already-past deadline fires immediately rather than never.
 func armDurationFor(next, now time.Time) time.Duration {
@@ -300,16 +261,12 @@ func armDurationFor(next, now time.Time) time.Duration {
 	return remaining
 }
 
-// resetLocked tears down any previous ticker or timer and installs a fresh done
+// resetLocked tears down any previous timer and installs a fresh done
 // channel. The caller must hold mu. It returns the done channel and the parent
 // context as locals, because the goroutine that uses them must not read the
 // struct fields Stop() zeroes. The parent context is not replaced: in-flight
 // cycles outlive a restart (agent-os-xjl4).
 func (s *BackupSchedulerService) resetLocked() (chan struct{}, context.Context) {
-	if s.ticker != nil {
-		s.ticker.Stop()
-		s.ticker = nil
-	}
 	if s.timer != nil {
 		s.timer.Stop()
 		s.timer = nil
@@ -325,9 +282,9 @@ func (s *BackupSchedulerService) resetLocked() (chan struct{}, context.Context) 
 	return s.done, s.parentCtx
 }
 
-// beginCycle is the guarded entry to a backup cycle, shared verbatim by the
-// interval and scheduled paths so the concurrency discipline exists exactly
-// once. It reports whether a cycle was actually started.
+// beginCycle is the guarded entry to a backup cycle, so the concurrency
+// discipline exists exactly once. It reports whether a cycle was actually
+// started.
 func (s *BackupSchedulerService) beginCycle(parentCtx context.Context) bool {
 	s.mu.Lock()
 	if s.stopped {
@@ -374,11 +331,11 @@ func (s *BackupSchedulerService) beginCycle(parentCtx context.Context) bool {
 	return true
 }
 
-// Stop halts the ticker or timer. A cycle already running is left to finish:
-// a schedule save stops and restarts the scheduler, and must not cancel the
-// backup in progress (agent-os-xjl4). The single-flight guard keeps a restarted
-// ticker from overlapping it. Unlike Close it does not latch: Start may arm the
-// scheduler again.
+// Stop halts the timer. A cycle already running is left to finish: a schedule
+// save stops and restarts the scheduler, and must not cancel the backup in
+// progress (agent-os-xjl4). The single-flight guard keeps a restarted timer
+// from overlapping it. Unlike Close it does not latch: StartScheduled may arm
+// the scheduler again.
 func (s *BackupSchedulerService) Stop() {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
@@ -410,7 +367,7 @@ func (s *BackupSchedulerService) Close() {
 	}
 }
 
-// stopLocked halts the ticker or timer. The caller holds lifecycleMu.
+// stopLocked halts the timer. The caller holds lifecycleMu.
 func (s *BackupSchedulerService) stopLocked() {
 	s.mu.Lock()
 
@@ -421,12 +378,8 @@ func (s *BackupSchedulerService) stopLocked() {
 	// (agent-os-o26).
 	s.stopped = true
 
-	if s.ticker != nil {
-		s.ticker.Stop()
-		s.ticker = nil
-	}
 	if s.timer != nil {
-		// Stopped here, drained by the scheduled goroutine's <-done branch so
+		// Stopped here, drained by the timer goroutine's <-done branch so
 		// that timer.C has exactly one receiver.
 		s.timer.Stop()
 		s.timer = nil
@@ -444,29 +397,15 @@ func (s *BackupSchedulerService) stopLocked() {
 	s.mu.Unlock()
 }
 
-// Restart stops then starts the scheduler with a new interval, as one
-// transition under lifecycleMu: no other Start, Stop or Close lands between the
-// halves. It is a no-op once Close has latched the scheduler.
-func (s *BackupSchedulerService) Restart(interval time.Duration) {
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-	if s.refuseIfClosed("Restart") {
-		return
-	}
-	s.stopLocked()
-	s.startLocked(interval)
-}
-
-// IsRunning reports whether the scheduler is active in either mode: an
-// interval ticker or a scheduled-mode timer.
+// IsRunning reports whether the timer is armed.
 func (s *BackupSchedulerService) IsRunning() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.ticker != nil || s.timer != nil
+	return s.timer != nil
 }
 
-// nextFireAt reports the instant the scheduled-mode timer is working towards.
-// ok is false in interval mode and once the scheduler has been stopped.
+// nextFireAt reports the instant the timer is working towards. ok is false
+// once the scheduler has been stopped.
 // Only tests call it, to observe the armed timer.
 func (s *BackupSchedulerService) nextFireAt() (time.Time, bool) {
 	s.mu.Lock()

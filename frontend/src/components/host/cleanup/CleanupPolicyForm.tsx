@@ -7,6 +7,8 @@ import { NumericField } from '@/components/settings/NumericField'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { HelpHint } from '@/components/ui/help-hint'
+import { ScheduleTimeDaysFields } from '@/components/settings/ScheduleModeFields'
+import { formatSchedule } from '@/lib/format'
 import { LoadingSpinner } from '@/components/LoadingSkeleton'
 import { RefreshFailedNotice } from '@/components/RefreshFailedNotice'
 import { useDockerCleanupPolicy, useUpdateDockerCleanupPolicy } from '@/hooks/useResources'
@@ -40,7 +42,10 @@ const SWITCH_WARNINGS: Partial<Record<CleanupCategory, string>> = {
 interface PolicyDraft {
   enabled?: boolean
   minAgeHours?: number | null
-  intervalHours?: number | null
+  /** "HH:MM"; '' while the operator has cleared the time box. */
+  time?: string
+  /** Go weekday ints, ascending. */
+  days?: number[]
   categories?: Partial<DockerCleanupCategories>
   thresholdGb?: number | null
 }
@@ -49,9 +54,16 @@ interface PolicyDraft {
 interface PolicyPayload {
   enabled?: boolean
   minAgeHours?: number
-  intervalHours?: number
+  time?: string
+  days?: number[]
   categories?: Partial<DockerCleanupCategories>
   alertThresholdBytes?: number
+}
+
+/** Element-wise: both sides are canonical ascending ints, and `!==` would
+ *  compare array references, so an untouched form would never read clean. */
+function sameDays(a: readonly number[], b: readonly number[]): boolean {
+  return a.length === b.length && a.every((day, i) => day === b[i])
 }
 
 interface CleanupPolicyFormProps {
@@ -97,38 +109,40 @@ export function CleanupPolicyForm({ startEnabled, onSaved, onCancel }: CleanupPo
   // `!== undefined`, not `??`: null is "cleared", and `??` would turn it back
   // into the saved value, so the box would snap back as the operator cleared it.
   const minAgeHours = draft.minAgeHours !== undefined ? draft.minAgeHours : data.minAgeHours
-  const intervalHours = draft.intervalHours !== undefined ? draft.intervalHours : data.intervalHours
+  const time = draft.time ?? data.time
+  const days = draft.days ?? data.days
   const savedThresholdGb = Math.round(data.alertThresholdBytes / GIB)
   const thresholdGb = draft.thresholdGb !== undefined ? draft.thresholdGb : savedThresholdGb
   const categories: DockerCleanupCategories = { ...data.categories, ...draft.categories }
 
   const ageBelowFloor = minAgeHours !== null && minAgeHours < data.minAllowedAgeHours
-  const intervalBelowFloor = intervalHours !== null && intervalHours < data.minAllowedIntervalHours
   const thresholdTooHigh = thresholdGb !== null && thresholdGb > MAX_THRESHOLD_GB
   const noCategory = enabled && CLEANUP_CATEGORY_ORDER.every((c) => !categories[c])
   const invalid =
-    minAgeHours === null || intervalHours === null || thresholdGb === null ||
-    ageBelowFloor || intervalBelowFloor || thresholdTooHigh || noCategory
+    minAgeHours === null || time === '' || thresholdGb === null ||
+    ageBelowFloor || thresholdTooHigh || noCategory
 
   const changedCategories = CLEANUP_CATEGORY_ORDER.filter((c) => categories[c] !== data.categories[c])
   const thresholdChanged = draft.thresholdGb !== undefined && thresholdGb !== savedThresholdGb
   const dirty =
     enabled !== data.enabled ||
     minAgeHours !== data.minAgeHours ||
-    intervalHours !== data.intervalHours ||
+    time !== data.time ||
+    !sameDays(days, data.days) ||
     changedCategories.length > 0 ||
     thresholdChanged
   const volumesNewlyOn = categories.volumes && !data.categories.volumes
 
   const save = () => {
     // Only what changed: every field of the PUT is optional (the server merges
-    // a partial categories object), and sending an unchanged interval re-arms
-    // the scheduler's ticker for no reason.
-    if (minAgeHours === null || intervalHours === null || thresholdGb === null) return
+    // a partial categories object), and sending an unchanged time re-arms the
+    // scheduler for no reason.
+    if (minAgeHours === null || time === '' || thresholdGb === null) return
     const payload: PolicyPayload = {}
     if (enabled !== data.enabled) payload.enabled = enabled
     if (minAgeHours !== data.minAgeHours) payload.minAgeHours = minAgeHours
-    if (intervalHours !== data.intervalHours) payload.intervalHours = intervalHours
+    if (time !== data.time) payload.time = time
+    if (!sameDays(days, data.days)) payload.days = days
     if (changedCategories.length > 0) {
       payload.categories = Object.fromEntries(changedCategories.map((c) => [c, categories[c]]))
     }
@@ -175,6 +189,17 @@ export function CleanupPolicyForm({ startEnabled, onSaved, onCancel }: CleanupPo
         <Label htmlFor="docker-cleanup-enabled">Run cleanup on a schedule</Label>
       </div>
 
+      <ScheduleTimeDaysFields
+        idPrefix="docker-cleanup"
+        time={time}
+        onTimeChange={(t) => setDraft((d) => ({ ...d, time: t }))}
+        days={days}
+        onDaysChange={(ds) => setDraft((d) => ({ ...d, days: ds }))}
+        serverTimezone={data.serverTimezone}
+        serverTimeOffset={data.serverTimeOffset}
+      />
+      {time === '' && <p className="text-xs text-destructive">Pick a time of day.</p>}
+
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
         <div className="space-y-1">
           <div className="flex items-center gap-1.5">
@@ -194,27 +219,11 @@ export function CleanupPolicyForm({ startEnabled, onSaved, onCancel }: CleanupPo
             Only what was created more than this many hours ago is removed.
           </p>
         </div>
-
-        <div className="space-y-1">
-          <Label htmlFor="docker-cleanup-interval">Run every (hours)</Label>
-          <NumericField
-            id="docker-cleanup-interval"
-            min={data.minAllowedIntervalHours}
-            value={intervalHours}
-            onValueChange={(v) => setDraft((d) => ({ ...d, intervalHours: v }))}
-          />
-          <p className="text-xs text-muted-foreground">How often the scheduled cleanup runs.</p>
-        </div>
       </div>
 
       {ageBelowFloor && (
         <p className="text-xs text-destructive">
           The age floor must be at least {data.minAllowedAgeHours} hours.
-        </p>
-      )}
-      {intervalBelowFloor && (
-        <p className="text-xs text-destructive">
-          The interval must be at least {data.minAllowedIntervalHours} hours.
         </p>
       )}
 
@@ -273,8 +282,8 @@ export function CleanupPolicyForm({ startEnabled, onSaved, onCancel }: CleanupPo
           className="space-y-3 rounded-md border border-destructive/50 p-3 text-sm"
         >
           <p>
-            Automatic cleanup will remove unattached volumes older than {minAgeHours} h, every{' '}
-            {intervalHours} h. {SWITCH_WARNINGS.volumes}
+            Automatic cleanup will remove unattached volumes older than {minAgeHours} h,{' '}
+            {formatSchedule(time, days)}. {SWITCH_WARNINGS.volumes}
           </p>
           <div className="flex justify-end gap-2">
             <Button type="button" variant="outline" onClick={() => setConfirmingVolumes(false)}>

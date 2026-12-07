@@ -36,7 +36,8 @@ directory (`--one-file-system`) and directories marked with a `CACHEDIR.TAG`
 file. Back up volume data separately.
 
 Backups can be triggered manually (Settings, Backup, **Back up now**) or run
-on a schedule.
+on a schedule: turn on **Run scheduled backups** and pick a time of day and the
+days. They are off until you turn them on.
 
 ## Checking that backups can be restored
 

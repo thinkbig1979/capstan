@@ -25,13 +25,16 @@ vi.mock('sonner', () => ({
 
 const GIB = 1024 ** 3
 
-// The floors are deliberately NOT the server's current 1/1: they come off the
+// The age floor is deliberately NOT the server's current 1: it comes off the
 // wire, so a form that hardcoded the real floor would still pass against 1 and
 // tell us nothing.
 const POLICY = {
   enabled: false,
   minAgeHours: 168,
-  intervalHours: 24,
+  time: '04:00',
+  days: [0, 1, 2, 3, 4, 5, 6],
+  serverTimezone: 'UTC',
+  serverTimeOffset: '+00:00',
   categories: {
     danglingImages: true,
     unusedImages: false,
@@ -42,7 +45,6 @@ const POLICY = {
   },
   alertThresholdBytes: 5 * GIB,
   minAllowedAgeHours: 6,
-  minAllowedIntervalHours: 2,
 }
 
 const SWITCH_LABELS = [
@@ -77,7 +79,7 @@ beforeEach(() => {
   mockUpdateCleanupPolicy.mockResolvedValue(POLICY)
 })
 
-describe('CleanupPolicyForm: the age floor and interval', () => {
+describe('CleanupPolicyForm: the age floor and the schedule', () => {
   it('disables Save below the floor and enables it at the floor', async () => {
     renderForm()
     const age = await screen.findByLabelText('Age floor (hours)')
@@ -99,21 +101,45 @@ describe('CleanupPolicyForm: the age floor and interval', () => {
     expect(save()).toBeDisabled()
   })
 
-  it('blocks Save while the interval is below its floor', async () => {
+  it('shows the stored time and days, and no interval field (agent-os-27xld)', async () => {
+    mockGetCleanupPolicy.mockResolvedValue({ ...POLICY, time: '05:30', days: [1, 3] })
     renderForm()
-    fireEvent.change(await screen.findByLabelText('Run every (hours)'), { target: { value: '1' } })
 
-    expect(save()).toBeDisabled()
-    expect(screen.getByText('The interval must be at least 2 hours.')).toBeInTheDocument()
+    expect(await screen.findByLabelText('Time of day')).toHaveValue('05:30')
+    expect(screen.getByRole('button', { name: 'Monday' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Wednesday' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'Tuesday' })).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByText('Times are in UTC (+00:00), the server\'s own clock.')).toBeInTheDocument()
+    expect(screen.queryByLabelText('Run every (hours)')).not.toBeInTheDocument()
   })
 
-  it('sends only the fields that changed', async () => {
+  it('sends only the fields that changed: the time', async () => {
     renderForm()
-    fireEvent.change(await screen.findByLabelText('Run every (hours)'), { target: { value: '12' } })
+    fireEvent.change(await screen.findByLabelText('Time of day'), { target: { value: '05:30' } })
     fireEvent.click(save())
 
     await waitFor(() => expect(mockUpdateCleanupPolicy).toHaveBeenCalledTimes(1))
-    expect(mockUpdateCleanupPolicy).toHaveBeenCalledWith({ intervalHours: 12 })
+    expect(mockUpdateCleanupPolicy).toHaveBeenCalledWith({ time: '05:30' })
+  })
+
+  it('sends only the fields that changed: the days', async () => {
+    renderForm()
+    fireEvent.click(await screen.findByRole('button', { name: 'Sunday' }))
+    fireEvent.click(save())
+
+    await waitFor(() => expect(mockUpdateCleanupPolicy).toHaveBeenCalledTimes(1))
+    expect(mockUpdateCleanupPolicy).toHaveBeenCalledWith({ days: [1, 2, 3, 4, 5, 6] })
+  })
+
+  it('blocks Save while the time is cleared', async () => {
+    renderForm()
+    const time = await screen.findByLabelText('Time of day')
+    fireEvent.change(time, { target: { value: '05:30' } })
+    expect(save()).toBeEnabled()
+
+    fireEvent.change(time, { target: { value: '' } })
+    expect(save()).toBeDisabled()
+    expect(screen.getByText('Pick a time of day.')).toBeInTheDocument()
   })
 
   it('sends the enabled switch when it is the only change', async () => {
@@ -169,7 +195,7 @@ describe('CleanupPolicyForm: a failed REFETCH must not discard data (agent-os-wc
       expect(queryClient.getQueryState(['settings', 'docker-cleanup'])?.status).toBe('error'),
     )
     expect(screen.getByLabelText('Age floor (hours)')).toHaveValue(240)
-    expect(screen.getByLabelText('Run every (hours)')).toHaveValue(24)
+    expect(screen.getByLabelText('Time of day')).toHaveValue('04:00')
     expect(screen.queryByText(/The cleanup schedule could not be read/)).not.toBeInTheDocument()
     expect(screen.getByText(/Could not refresh the cleanup schedule/)).toBeInTheDocument()
   })
@@ -183,7 +209,6 @@ describe('CleanupPolicyForm: a failed REFETCH must not discard data (agent-os-wc
 describe('CleanupPolicyForm: a cleared numeric field is empty, not 0 (agent-os-qags.4)', () => {
   it.each([
     ['Age floor (hours)', '240'],
-    ['Run every (hours)', '48'],
     ['Warn on the dashboard when more than this many GB can be freed', '10'],
   ])('%s: clearing keeps the box empty and blocks Save', async (label, typed) => {
     renderForm()
@@ -202,14 +227,14 @@ describe('CleanupPolicyForm: a cleared numeric field is empty, not 0 (agent-os-q
 
   it('refilling the field re-enables Save and sends the typed value', async () => {
     renderForm()
-    const input = await screen.findByLabelText('Run every (hours)')
+    const input = await screen.findByLabelText('Age floor (hours)')
 
     fireEvent.change(input, { target: { value: '' } })
     fireEvent.change(input, { target: { value: '48' } })
 
     expect(screen.queryByText('Enter a number')).not.toBeInTheDocument()
     fireEvent.click(save())
-    await waitFor(() => expect(mockUpdateCleanupPolicy).toHaveBeenCalledWith({ intervalHours: 48 }))
+    await waitFor(() => expect(mockUpdateCleanupPolicy).toHaveBeenCalledWith({ minAgeHours: 48 }))
   })
 })
 
@@ -284,7 +309,7 @@ describe('CleanupPolicyForm: categories (D98-A)', () => {
     fireEvent.click(save())
 
     const ask = await screen.findByTestId('cleanup-volumes-confirm')
-    expect(ask).toHaveTextContent('remove unattached volumes older than 168 h, every 24 h')
+    expect(ask).toHaveTextContent('remove unattached volumes older than 168 h, at 04:00 every day')
     expect(mockUpdateCleanupPolicy).not.toHaveBeenCalled()
 
     fireEvent.click(screen.getByRole('button', { name: 'Turn on volume removal' }))
@@ -309,10 +334,10 @@ describe('CleanupPolicyForm: categories (D98-A)', () => {
   it('does not ask again when volumes were already on', async () => {
     mockGetCleanupPolicy.mockResolvedValue({ ...POLICY, categories: { ...POLICY.categories, volumes: true } })
     renderForm()
-    fireEvent.change(await screen.findByLabelText('Run every (hours)'), { target: { value: '12' } })
+    fireEvent.change(await screen.findByLabelText('Time of day'), { target: { value: '05:30' } })
     fireEvent.click(save())
 
-    await waitFor(() => expect(mockUpdateCleanupPolicy).toHaveBeenCalledWith({ intervalHours: 12 }))
+    await waitFor(() => expect(mockUpdateCleanupPolicy).toHaveBeenCalledWith({ time: '05:30' }))
     expect(screen.queryByTestId('cleanup-volumes-confirm')).toBeNull()
   })
 })

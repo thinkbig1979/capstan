@@ -72,11 +72,11 @@ func u0ndWriters() []u0ndWriter {
 		{
 			name:     "docker cleanup updateCleanupPolicy",
 			path:     "/api/resources/cleanup/policy",
-			body:     `{"enabled":true,"intervalHours":48}`,
+			body:     `{"enabled":true,"time":"05:30"}`,
 			earlier:  services.SettingDockerCleanupEnabled,
-			later:    services.SettingDockerCleanupIntervalHours,
+			later:    services.SettingDockerCleanupTime,
 			newEarly: "true",
-			newLater: "48",
+			newLater: "05:30",
 			newRouter: func(t *testing.T, db *database.DB) *gin.Engine {
 				t.Helper()
 				h := NewResourcesHandler(nil, db, nil)

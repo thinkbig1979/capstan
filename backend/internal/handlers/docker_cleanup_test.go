@@ -219,16 +219,49 @@ func TestDockerCleanupPolicyRejectsLowFloor(t *testing.T) {
 			"an accepted policy PUT did not re-arm the scheduler, so opting in would need a process restart")
 	})
 
-	t.Run("an interval below its floor is rejected too", func(t *testing.T) {
+	t.Run("the retired intervalHours is refused, not ignored", func(t *testing.T) {
+		db := fn7x3MemoryDB(t)
+		r, _, armer := fn7x3Router(t, db)
+
+		for _, body := range []string{`{"intervalHours":6}`, `{"intervalHours":0}`, `{"enabled":true,"intervalHours":6}`} {
+			w := fn7x3Do(t, r, http.MethodPut, "/api/resources/cleanup/policy", body)
+			require.Equal(t, http.StatusBadRequest, w.Code,
+				"%s was accepted; an old client setting an interval must not get a 200 (agent-os-27xld). body = %s", body, w.Body.String())
+			require.Contains(t, w.Body.String(), "intervalHours was removed")
+		}
+		require.Empty(t, storedPolicyKeys(t, db), "a refused request stored something")
+		require.Zero(t, armer.armCalls(), "a refused request re-armed the scheduler")
+	})
+
+	t.Run("time and days are validated before anything is stored", func(t *testing.T) {
+		for _, body := range []string{
+			`{"time":"25:00"}`, `{"time":"4:00"}`, `{"time":"later"}`,
+			`{"days":[7]}`, `{"days":[-1]}`, `{"days":[]}`,
+			`{"enabled":true,"time":"04:00","days":[]}`,
+		} {
+			db := fn7x3MemoryDB(t)
+			r, _, armer := fn7x3Router(t, db)
+			w := fn7x3Do(t, r, http.MethodPut, "/api/resources/cleanup/policy", body)
+			require.Equal(t, http.StatusBadRequest, w.Code, "%s was accepted: %s", body, w.Body.String())
+			require.Empty(t, storedPolicyKeys(t, db), "%s: a refused request stored something", body)
+			require.Zero(t, armer.armCalls(), "%s: a refused request re-armed the scheduler", body)
+		}
+	})
+
+	t.Run("time and days are stored normalised and returned", func(t *testing.T) {
 		db := fn7x3MemoryDB(t)
 		r, _, _ := fn7x3Router(t, db)
 
-		w := fn7x3Do(t, r, http.MethodPut, "/api/resources/cleanup/policy", `{"intervalHours":0}`)
-		require.Equal(t, http.StatusBadRequest, w.Code,
-			"intervalHours=0 was accepted; time.NewTicker panics on a non-positive duration. body = %s", w.Body.String())
-
-		w = fn7x3Do(t, r, http.MethodPut, "/api/resources/cleanup/policy", `{"intervalHours":6}`)
-		require.Equal(t, http.StatusOK, w.Code, "a legal interval was rejected: %s", w.Body.String())
+		w := fn7x3Do(t, r, http.MethodPut, "/api/resources/cleanup/policy", `{"time":"23:15","days":[5,1,1]}`)
+		require.Equal(t, http.StatusOK, w.Code, "body = %s", w.Body.String())
+		var got cleanupPolicyResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+		require.Equal(t, "23:15", got.Time)
+		require.Equal(t, []int{1, 5}, got.Days)
+		require.Equal(t, map[string]string{
+			services.SettingDockerCleanupTime: "23:15",
+			services.SettingDockerCleanupDays: "1,5",
+		}, storedPolicyKeys(t, db))
 	})
 
 	t.Run("an empty policy body is rejected", func(t *testing.T) {
@@ -357,10 +390,12 @@ func TestDockerCleanupPolicyGetReturnsDefaultsAndTheFloor(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
 	require.False(t, got.Enabled, "cleanup must be DISABLED by default (FR7)")
 	require.Equal(t, services.DefaultCleanupMinAgeHours, got.MinAgeHours)
-	require.Equal(t, services.DefaultCleanupIntervalHours, got.IntervalHours)
+	require.Equal(t, "04:00", got.Time, "a new install cleans up at 04:00 (agent-os-27xld)")
+	require.Equal(t, []int{0, 1, 2, 3, 4, 5, 6}, got.Days, "a new install cleans up every day")
+	require.NotEmpty(t, got.ServerTimezone, "the form names the zone beside the time field")
+	require.Regexp(t, `^[+-]\d{2}:\d{2}$`, got.ServerTimeOffset)
 	require.Equal(t, services.MinCleanupAgeHours, got.MinAllowedAgeHours,
 		"the server floor is not on the wire, so the UI cannot show what it will reject")
-	require.Equal(t, services.MinCleanupIntervalHours, got.MinAllowedIntervalHours)
 }
 
 // TestDockerCleanupPolicyGetRefusesOnAReadFault: absent returns defaults, a FAULT
@@ -506,12 +541,12 @@ func TestDockerCleanupRoutesRefuseWithoutDocker(t *testing.T) {
 // Both arms run on the SAME fixture against the SAME fake, because a lone
 // "zero re-arms" assertion is satisfied just as well by a fake that can never
 // record one. The second arm is what proves the counter moves here at all.
-func TestDockerCleanupPolicyRearmsOnlyOnATickerChange(t *testing.T) {
+func TestDockerCleanupPolicyRearmsOnlyOnATimerChange(t *testing.T) {
 	seedEnabled := func(t *testing.T, db *database.DB) {
 		t.Helper()
 		require.NoError(t, db.SetSetting(services.SettingDockerCleanupEnabled, "true"))
 		require.NoError(t, db.SetSetting(services.SettingDockerCleanupMinAgeHours, "168"))
-		require.NoError(t, db.SetSetting(services.SettingDockerCleanupIntervalHours, "24"))
+		require.NoError(t, db.SetSetting(services.SettingDockerCleanupTime, "04:00"))
 	}
 
 	t.Run("minAgeHours alone does not re-arm", func(t *testing.T) {
@@ -526,19 +561,35 @@ func TestDockerCleanupPolicyRearmsOnlyOnATickerChange(t *testing.T) {
 		require.NoError(t, err, "the age floor was not stored")
 		require.Equal(t, "200", stored)
 		require.Zero(t, armer.armCalls(),
-			"a PUT touching only minAgeHours re-armed the scheduler; StartFromPolicy calls Stop first, so that discards a mid-flight interval and postpones a cleanup already counting down")
+			"a PUT touching only minAgeHours re-armed the scheduler; nothing about when cleanup runs changed")
 	})
 
-	t.Run("control: changing intervalHours DOES re-arm on the same fixture", func(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"time", `{"time":"05:30"}`},
+		{"days", `{"days":[1,3]}`},
+	} {
+		t.Run("control: changing "+tc.name+" DOES re-arm on the same fixture", func(t *testing.T) {
+			db := fn7x3MemoryDB(t)
+			seedEnabled(t, db)
+			r, _, armer := fn7x3Router(t, db)
+
+			w := fn7x3Do(t, r, http.MethodPut, "/api/resources/cleanup/policy", tc.body)
+
+			require.Equal(t, http.StatusOK, w.Code, "body = %s", w.Body.String())
+			require.Equal(t, 1, armer.armCalls(),
+				"changing the %s did not re-arm, so it would not take effect until the next process restart -- this arm is also the control proving the counter can move in this fixture", tc.name)
+		})
+	}
+
+	t.Run("re-sending the stored time does not re-arm", func(t *testing.T) {
 		db := fn7x3MemoryDB(t)
 		seedEnabled(t, db)
 		r, _, armer := fn7x3Router(t, db)
 
-		w := fn7x3Do(t, r, http.MethodPut, "/api/resources/cleanup/policy", `{"intervalHours":48}`)
+		w := fn7x3Do(t, r, http.MethodPut, "/api/resources/cleanup/policy", `{"time":"04:00"}`)
 
 		require.Equal(t, http.StatusOK, w.Code, "body = %s", w.Body.String())
-		require.Equal(t, 1, armer.armCalls(),
-			"changing the interval did not re-arm, so the new period would not take effect until the next process restart -- this arm is also the control proving the counter can move in this fixture")
+		require.Zero(t, armer.armCalls(), "an unchanged time re-armed the scheduler")
 	})
 }
 
@@ -603,7 +654,8 @@ func TestDockerCleanupRunOutlivesTheRequest(t *testing.T) {
 var cleanupPolicyKeys = []string{
 	services.SettingDockerCleanupEnabled,
 	services.SettingDockerCleanupMinAgeHours,
-	services.SettingDockerCleanupIntervalHours,
+	services.SettingDockerCleanupTime,
+	services.SettingDockerCleanupDays,
 	services.SettingDockerCleanupDanglingImages,
 	services.SettingDockerCleanupUnusedImages,
 	services.SettingDockerCleanupBuildCache,

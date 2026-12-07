@@ -186,12 +186,9 @@ func TestBackupScheduler_BackupDueDuringWeeklyVerifyIsSkippedWithARow(t *testing
 		v := &fakeVerifier{done: make(chan struct{})}
 		svc.SetVerifier(v)
 
-		const interval = 20 * time.Millisecond
-		svc.Start(interval)
-
-		// Tick 1 (20ms) backs up and starts the check, which blocks. Tick 2
-		// (40ms) falls due during it.
-		time.Sleep(interval*2 + interval/2)
+		// Fire 1 backs up and starts the check, which blocks; the cycle waits
+		// on it with no time bound. Fire 2, a day later, falls due during it.
+		sleepPastFires(t, svc, everyDayBackup(0, 1), 1)
 		assert.Equal(t, int32(1), runner.callCount.Load(), "no backup may start while the check runs")
 		assert.Equal(t, 1, v.launches())
 
@@ -203,7 +200,7 @@ func TestBackupScheduler_BackupDueDuringWeeklyVerifyIsSkippedWithARow(t *testing
 		assert.Equal(t, "scheduled backup skipped: the weekly repository check was still running", runs[0].ErrorMessage)
 
 		close(v.done)
-		time.Sleep(interval) // tick 3 at 60ms
+		time.Sleep(24 * time.Hour) // fire 3
 		assert.Equal(t, int32(2), runner.callCount.Load(), "backups resume once the check has finished")
 
 		svc.Stop()
@@ -219,9 +216,7 @@ func TestBackupScheduler_StopDoesNotWaitOutARunningWeeklyVerify(t *testing.T) {
 		v := &fakeVerifier{done: make(chan struct{})} // never finishes
 		svc.SetVerifier(v)
 
-		const interval = 20 * time.Millisecond
-		svc.Start(interval)
-		time.Sleep(interval + interval/2)
+		sleepPastFires(t, svc, everyDayBackup(0, 1), 0)
 		require.Equal(t, 1, v.launches(), "the check must be running before Stop")
 
 		// Stop leaves the cycle waiting on the check (agent-os-xjl4); Close ends it.
@@ -241,9 +236,7 @@ func TestBackupScheduler_CloseDoesNotWaitOutARunningWeeklyVerify(t *testing.T) {
 		v := &fakeVerifier{done: make(chan struct{})} // never finishes
 		svc.SetVerifier(v)
 
-		const interval = 20 * time.Millisecond
-		svc.Start(interval)
-		time.Sleep(interval + interval/2)
+		sleepPastFires(t, svc, everyDayBackup(0, 1), 0)
 		require.Equal(t, 1, v.launches(), "the check must be running before Close")
 
 		start := time.Now()

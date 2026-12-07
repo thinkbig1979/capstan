@@ -3,7 +3,6 @@ package services
 import (
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -44,10 +43,7 @@ func TestBackupScheduler_FailedVerifyDoesNotBlockScheduledBackups(t *testing.T) 
 		runner := &fakeBackupRunner{}
 		svc := NewBackupScheduler(runner, db, nil)
 
-		const interval = 20 * time.Millisecond
-		svc.Start(interval)
-
-		time.Sleep(interval*2 + interval/2) // 50ms: past ticks at 20ms and 40ms
+		sleepPastFires(t, svc, everyDayBackup(0, 1), 1) // two fires, a day apart
 		assert.Equal(t, int32(2), runner.callCount.Load(),
 			"scheduled backups must still run with a failed verify on record: the check warns, it does not block")
 

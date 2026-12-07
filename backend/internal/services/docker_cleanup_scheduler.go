@@ -19,9 +19,15 @@ import (
 // backup_auto_prune pattern rather than the per-target auto-update policy
 // table.
 const (
-	SettingDockerCleanupEnabled       = "docker_cleanup_enabled"
-	SettingDockerCleanupMinAgeHours   = "docker_cleanup_min_age_hours"
-	SettingDockerCleanupIntervalHours = "docker_cleanup_interval_hours"
+	SettingDockerCleanupEnabled     = "docker_cleanup_enabled"
+	SettingDockerCleanupMinAgeHours = "docker_cleanup_min_age_hours"
+	// Automatic cleanup runs at a time of day on chosen weekdays, like
+	// scheduled backups (agent-os-27xld). An absent row resolves to
+	// DefaultCleanupTime and DefaultScheduleDays, which is also what every
+	// install that had the retired docker_cleanup_interval_hours gets: Edwin
+	// chose 04:00 every day for them, so no migration writes a row.
+	SettingDockerCleanupTime = "docker_cleanup_time"
+	SettingDockerCleanupDays = "docker_cleanup_days"
 
 	// One key per category automatic cleanup may remove (D98-A), and the
 	// dashboard alert threshold (D98-C). An absent row resolves to the default
@@ -61,15 +67,11 @@ const (
 	// fresh install gets without choosing anything.
 	DefaultCleanupMinAgeHours = 168
 
-	// DefaultCleanupIntervalHours is how often the tick fires when the setting
-	// is unset or unparseable. Daily: dangling images accumulate one per
-	// auto-update, so anything more frequent buys nothing.
-	DefaultCleanupIntervalHours = 24
-
-	// MinCleanupIntervalHours is the floor on the tick interval. An interval of
-	// zero or less would make time.NewTicker panic, and a sub-hourly prune has
-	// no use case for housekeeping this coarse.
-	MinCleanupIntervalHours = 1
+	// DefaultCleanupTime is when automatic cleanup runs when no time is
+	// stored: 04:00, two hours after the default backup time, on
+	// DefaultScheduleDays. Once a day is enough: dangling images accumulate
+	// one per auto-update.
+	DefaultCleanupTime = "04:00"
 
 	// DockerCleanupRunTimeout bounds one cleanup run, scheduled or manual. A
 	// prune of a badly overgrown image store is slow but not hour-slow; the
@@ -125,14 +127,40 @@ func (c DockerCleanupCategories) AnyOn() bool {
 // DockerCleanupPolicy is the operator-facing cleanup policy, resolved from
 // settings.
 type DockerCleanupPolicy struct {
-	Enabled             bool                    `json:"enabled"`
-	MinAgeHours         int                     `json:"minAgeHours"`
-	IntervalHours       int                     `json:"intervalHours"`
+	Enabled     bool `json:"enabled"`
+	MinAgeHours int  `json:"minAgeHours"`
+	// Time ("HH:MM") and Days (comma-separated Go weekdays, 0=Sunday) are the
+	// stored schedule, in the form ParseDailySchedule takes.
+	Time                string                  `json:"time"`
+	Days                string                  `json:"days"`
 	Categories          DockerCleanupCategories `json:"categories"`
 	AlertThresholdBytes int64                   `json:"alertThresholdBytes"`
 }
 
-// ResolveDockerCleanupPolicy reads the three policy keys, falling back to the
+// Schedule is the schedule automatic cleanup runs on: the stored time and
+// days, or DefaultCleanupTime on DefaultScheduleDays when they do not parse.
+// err is the parse error that forced the default. The PATCH handler rejects a
+// bad value with 400, so a stored one was written some other way; cleanup
+// still runs, as backups do (effectiveSchedule), and the caller logs why.
+func (p DockerCleanupPolicy) Schedule() (DailySchedule, error) {
+	sched, err := ParseDailySchedule(p.Time, p.Days)
+	if err != nil {
+		return defaultCleanupSchedule, err
+	}
+	return sched, nil
+}
+
+// defaultCleanupSchedule is DefaultCleanupTime on DefaultScheduleDays, parsed
+// once; see defaultBackupSchedule.
+var defaultCleanupSchedule = func() DailySchedule {
+	sched, err := ParseDailySchedule(DefaultCleanupTime, DefaultScheduleDays)
+	if err != nil {
+		panic(fmt.Sprintf("default cleanup schedule does not parse: %v", err))
+	}
+	return sched
+}()
+
+// ResolveDockerCleanupPolicy reads the policy keys, falling back to the
 // defaults for an ABSENT or unparseable value and returning an error for an
 // UNREADABLE one.
 //
@@ -156,7 +184,11 @@ func ResolveDockerCleanupPolicy(db *database.DB) (DockerCleanupPolicy, error) {
 	if err != nil {
 		return DockerCleanupPolicy{}, err
 	}
-	interval, err := resolveIntSetting(db, SettingDockerCleanupIntervalHours, "", DefaultCleanupIntervalHours)
+	timeOfDay, err := resolveStringSetting(db, SettingDockerCleanupTime, "", DefaultCleanupTime)
+	if err != nil {
+		return DockerCleanupPolicy{}, err
+	}
+	days, err := resolveStringSetting(db, SettingDockerCleanupDays, "", DefaultScheduleDays)
 	if err != nil {
 		return DockerCleanupPolicy{}, err
 	}
@@ -195,25 +227,26 @@ func ResolveDockerCleanupPolicy(db *database.DB) (DockerCleanupPolicy, error) {
 	return DockerCleanupPolicy{
 		Enabled:             enabled,
 		MinAgeHours:         minAge,
-		IntervalHours:       interval,
+		Time:                timeOfDay,
+		Days:                days,
 		Categories:          cats,
 		AlertThresholdBytes: int64(threshold),
 	}, nil
 }
 
-// DockerCleanupSchedulerService runs the cleanup tick on its own ticker.
+// DockerCleanupSchedulerService runs automatic cleanup at the policy's time of
+// day on the policy's weekdays.
 //
 // It mirrors BackupSchedulerService's lifecycle field-for-field -- same mu,
 // done, running single-flight guard, stopped/wg ordering (agent-os-o26) and
-// 10-second graceful-shutdown timeout -- minus the scheduled wall-clock mode,
-// which has no counterpart here: the policy is an interval in hours, not a time
-// of day.
+// 10-second graceful-shutdown timeout -- and runs the same wait loop,
+// dailyTimer (agent-os-27xld).
 type DockerCleanupSchedulerService struct {
 	runner dockerCleanupRunner
 	db     *database.DB
 	logger *slog.Logger
 
-	// lifecycleMu serialises Start, StartFromPolicy, Stop and Close, so
+	// lifecycleMu serialises StartScheduled, StartFromPolicy, Stop and Close, so
 	// StartFromPolicy's stop, policy read and start are one transition and no
 	// other lands between them (agent-os-z91e.30, the shape agent-os-z91e.5 gave
 	// SchedulerService). Separate from mu on purpose: Stop holds it across its
@@ -222,18 +255,18 @@ type DockerCleanupSchedulerService struct {
 	// Order: lifecycleMu before mu, never the reverse.
 	lifecycleMu sync.Mutex
 	// closed is the terminal latch set by Close at process shutdown. Once set,
-	// Start and StartFromPolicy refuse, so a policy PUT still being served during
-	// shutdown cannot re-arm the ticker. Guarded by lifecycleMu; nothing clears
+	// StartScheduled and StartFromPolicy refuse, so a policy PUT still being
+	// served during shutdown cannot re-arm the timer. Guarded by lifecycleMu; nothing clears
 	// it, it ends with the process.
 	closed bool
 
 	mu      sync.Mutex
-	ticker  *time.Ticker
+	timer   *time.Timer // nil while stopped
 	done    chan struct{}
 	running bool // single-flight guard: true while a cycle is executing
 	// stopped is set under mu by Stop() before it ever calls s.wg.Wait(), and
 	// checked under the same mu before s.wg.Add(1). Without it, Add from the
-	// ticker goroutine is unsynchronized with Stop's Wait from the race
+	// timer goroutine is unsynchronized with Stop's Wait from the race
 	// detector's point of view; see BackupSchedulerService.stopped for the full
 	// reasoning (agent-os-o26).
 	stopped      bool
@@ -241,13 +274,11 @@ type DockerCleanupSchedulerService struct {
 	parentCtx    context.Context
 	parentCancel context.CancelFunc
 
-	// armedAt and interval describe the armed ticker, so NextRunAt can say when
-	// it fires next. Set under mu by startLocked and zeroed by stopLocked, so
-	// they end when the ticker does. now is the clock they are read against;
-	// tests replace it.
-	armedAt  time.Time
-	interval time.Duration
-	now      func() time.Time
+	// sched is the armed schedule, so NextRunAt can say when it fires next.
+	// Set under mu when armed and cleared by stopLocked, so it ends when the
+	// timer does. now is the clock NextRunAt reads; tests replace it.
+	sched *DailySchedule
+	now   func() time.Time
 }
 
 // NewDockerCleanupScheduler constructs the scheduler. *DockerCleanupService
@@ -268,15 +299,15 @@ func NewDockerCleanupScheduler(runner dockerCleanupRunner, db *database.DB, logg
 	}
 }
 
-// Start starts the ticker at the given interval. Calling it while running is
-// equivalent to Restart.
-func (s *DockerCleanupSchedulerService) Start(interval time.Duration) {
+// StartScheduled arms the timer for sched. Calling it while running restarts
+// it. Production enters through StartFromPolicy.
+func (s *DockerCleanupSchedulerService) StartScheduled(sched DailySchedule) {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
-	if s.refuseIfClosed("Start") {
+	if s.refuseIfClosed("StartScheduled") {
 		return
 	}
-	s.startLocked(interval)
+	s.startLocked(sched)
 }
 
 // refuseIfClosed reports whether Close has latched the scheduler shut, logging
@@ -289,35 +320,47 @@ func (s *DockerCleanupSchedulerService) refuseIfClosed(op string) bool {
 	return true
 }
 
-// startLocked arms the ticker. The caller holds lifecycleMu.
-func (s *DockerCleanupSchedulerService) startLocked(interval time.Duration) {
+// startLocked arms the timer for sched's next slot. The caller holds
+// lifecycleMu.
+func (s *DockerCleanupSchedulerService) startLocked(sched DailySchedule) {
+	next, ok := sched.NextAfter(time.Now())
+	if !ok { // arm-refusal-ok: unreachable from production, ParseDailySchedule rejects an empty day list and Schedule falls back to the default
+		s.logger.Error("Docker cleanup scheduler not started: schedule selects no weekdays")
+		return
+	}
+	s.startAtLocked(sched, next)
+}
+
+// startAtLocked is startLocked with the FIRST fire instant supplied, as
+// BackupSchedulerService.startScheduledAt does, so tests can run the real
+// timer goroutine within milliseconds. The caller holds lifecycleMu.
+func (s *DockerCleanupSchedulerService) startAtLocked(sched DailySchedule, next time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	done, parentCtx := s.resetLocked()
 
-	s.ticker = time.NewTicker(interval)
-	s.armedAt = s.now()
-	s.interval = interval
-	// Captured as a local so the goroutine never reads the struct fields Stop()
-	// zeroes.
-	ticker := s.ticker
+	s.sched = &sched
+	// Armed short deliberately; see scheduledWakeInterval.
+	s.timer = time.NewTimer(armDurationFor(next, time.Now()))
 
-	go func() {
-		s.logger.Info("Docker cleanup scheduler started", "interval", interval)
-		for {
-			select {
-			case <-ticker.C:
-				s.beginCycle(parentCtx)
-			case <-done:
-				s.logger.Info("Docker cleanup scheduler stopped")
-				return
-			}
-		}
-	}()
+	s.logger.Info("Docker cleanup scheduler started",
+		"time", sched.FormatTime(),
+		"days", sched.FormatDays(),
+		"next_run", next,
+	)
+	go dailyTimer{
+		name:     "Docker cleanup",
+		sched:    sched,
+		timer:    s.timer,
+		done:     done,
+		fire:     func() { s.beginCycle(parentCtx) },
+		advanced: func(time.Time) {},
+		logger:   s.logger,
+	}.run(next)
 }
 
-// StartFromPolicy arms the ticker from the stored policy, and is the only entry
+// StartFromPolicy arms the timer from the stored policy, and is the only entry
 // point production uses. It is also what the policy PUT handler calls, so an
 // operator who opts in does not have to restart the process for the schedule to
 // exist.
@@ -329,12 +372,14 @@ func (s *DockerCleanupSchedulerService) startLocked(interval time.Duration) {
 //     here is the rltu/r1kc shape.
 //   - disabled: arm nothing, silently. This is the fresh-install state (FR7) and
 //     logging it would print a line on every boot of every install.
-//   - enabled: arm at the policy interval.
+//   - enabled: arm at the policy's time and days. A stored schedule that does
+//     not parse arms the default (DefaultCleanupTime, every day) and logs at
+//     ERROR, as backups do: cleanup quietly stopping is the original incident.
 //
 // It always stops first (under lifecycleMu, so stop, policy read and start are
 // one transition and a concurrent call cannot interleave), so calling it after an operator disables cleanup tears
-// the previous ticker down rather than leaving it running. That also means the
-// policy PUT handler's call, when the read-back fails, has just stopped a ticker
+// the previous timer down rather than leaving it running. That also means the
+// policy PUT handler's call, when the read-back fails, has just stopped a timer
 // that was armed: the row is written for both callers, because in both the
 // outcome is the same (no cleanup runs until the policy is readable).
 func (s *DockerCleanupSchedulerService) StartFromPolicy() {
@@ -355,25 +400,26 @@ func (s *DockerCleanupSchedulerService) StartFromPolicy() {
 	if !policy.Enabled {
 		return
 	}
-	s.startLocked(time.Duration(clampCleanupIntervalHours(policy.IntervalHours)) * time.Hour)
-}
-
-// clampCleanupIntervalHours floors the interval. A ticker built from a
-// non-positive duration panics, and the stored value is operator-supplied.
-func clampCleanupIntervalHours(h int) int {
-	if h < MinCleanupIntervalHours {
-		return MinCleanupIntervalHours
+	sched, parseErr := policy.Schedule()
+	if parseErr != nil { // arm-refusal-ok: not a refusal, the default schedule is armed below; see DockerCleanupPolicy.Schedule
+		s.logger.Error("Invalid stored Docker cleanup schedule; cleaning up at the default time instead",
+			"time", policy.Time,
+			"days", policy.Days,
+			"default_time", DefaultCleanupTime,
+			"default_days", DefaultScheduleDays,
+			"error", parseErr,
+		)
 	}
-	return h
+	s.startLocked(sched)
 }
 
 // resetLocked tears down any previous run and installs a fresh lifecycle. The
 // caller holds mu. It returns the new done channel and parent context as locals
 // because the goroutine using them must not read the fields Stop() zeroes.
 func (s *DockerCleanupSchedulerService) resetLocked() (chan struct{}, context.Context) {
-	if s.ticker != nil {
-		s.ticker.Stop()
-		s.ticker = nil
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
 	}
 	if s.done != nil {
 		close(s.done)
@@ -423,15 +469,15 @@ func (s *DockerCleanupSchedulerService) beginCycle(parentCtx context.Context) bo
 	return true
 }
 
-// Stop stops the ticker and waits up to 10 seconds for an in-flight cycle. It
-// does not latch: Start or StartFromPolicy may arm the ticker again.
+// Stop stops the timer and waits up to 10 seconds for an in-flight cycle. It
+// does not latch: StartScheduled or StartFromPolicy may arm the timer again.
 func (s *DockerCleanupSchedulerService) Stop() {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 	s.stopLocked()
 }
 
-// Close stops the ticker like Stop and latches the scheduler shut, so a policy
+// Close stops the timer like Stop and latches the scheduler shut, so a policy
 // PUT that lands after shutdown began cannot re-arm it (agent-os-z91e.30).
 // main.go calls it at shutdown; nothing reopens it.
 func (s *DockerCleanupSchedulerService) Close() {
@@ -441,7 +487,7 @@ func (s *DockerCleanupSchedulerService) Close() {
 	s.stopLocked()
 }
 
-// stopLocked halts the ticker and waits (bounded) for an in-flight cycle. The
+// stopLocked halts the timer and waits (bounded) for an in-flight cycle. The
 // caller holds lifecycleMu.
 func (s *DockerCleanupSchedulerService) stopLocked() {
 	s.mu.Lock()
@@ -451,12 +497,13 @@ func (s *DockerCleanupSchedulerService) stopLocked() {
 	// (agent-os-o26).
 	s.stopped = true
 
-	if s.ticker != nil {
-		s.ticker.Stop()
-		s.ticker = nil
+	if s.timer != nil {
+		// Stopped here, drained by the timer goroutine's <-done branch so
+		// that timer.C has exactly one receiver.
+		s.timer.Stop()
+		s.timer = nil
 	}
-	s.armedAt = time.Time{}
-	s.interval = 0
+	s.sched = nil
 	if s.done != nil {
 		select {
 		case <-s.done:
@@ -483,33 +530,27 @@ func (s *DockerCleanupSchedulerService) stopLocked() {
 	}
 }
 
-// IsRunning reports whether the ticker is armed.
+// IsRunning reports whether the timer is armed.
 func (s *DockerCleanupSchedulerService) IsRunning() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.ticker != nil
+	return s.timer != nil
 }
 
-// NextRunAt reports when the armed ticker fires next, or the zero time when it
-// is not armed (cleanup disabled, the policy unreadable, or stopped).
-//
-// A time.Ticker keeps its phase: it fires at armedAt + k*interval and drops
-// ticks a slow receiver missed rather than shifting later ones. So the next
-// fire is the first multiple of the interval after now. At exactly a multiple
-// the tick is due now and the next one is a full interval later, hence k is at
-// least 1 and rounds up past an exact boundary.
+// NextRunAt reports the armed schedule's next instant after now, or the zero
+// time when nothing is armed (cleanup disabled, the policy unreadable, or
+// stopped).
 func (s *DockerCleanupSchedulerService) NextRunAt() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.ticker == nil || s.interval <= 0 {
+	if s.timer == nil || s.sched == nil {
 		return time.Time{}
 	}
-	elapsed := s.now().Sub(s.armedAt)
-	k := elapsed/s.interval + 1
-	if elapsed < 0 {
-		k = 1
+	next, ok := s.sched.NextAfter(s.now())
+	if !ok {
+		return time.Time{}
 	}
-	return s.armedAt.Add(k * s.interval)
+	return next
 }
 
 // runCycle is one tick: re-resolve the policy, then prune only if an operator

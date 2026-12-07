@@ -47,12 +47,14 @@ const CATEGORIES = {
 const POLICY = {
   enabled: true,
   minAgeHours: 168,
-  intervalHours: 24,
+  time: '04:00',
+  days: [0, 1, 2, 3, 4, 5, 6],
+  serverTimezone: 'UTC',
+  serverTimeOffset: '+00:00',
   categories: CATEGORIES,
   alertThresholdBytes: 5 * 1024 ** 3,
   nextRunAt: isoFromNow(5 * HOUR + 60_000),
   minAllowedAgeHours: 6,
-  minAllowedIntervalHours: 2,
 }
 
 const SUCCESS_RUN = {
@@ -176,7 +178,7 @@ describe('AutoCleanupPanel: status copy (AC8)', () => {
     renderPanel()
     const copy = await screen.findByTestId('auto-cleanup-copy')
     expect(copy).toHaveTextContent(
-      'Every 24 h removes dangling images and build cache older than 168 h.',
+      'Runs at 04:00 every day and removes dangling images and build cache older than 168 h.',
     )
     expect(copy).toHaveTextContent(
       'Never removed automatically: unused tagged images, stopped containers, volumes, networks.',
@@ -187,14 +189,15 @@ describe('AutoCleanupPanel: status copy (AC8)', () => {
   it('turning containers on moves "stopped containers" into the first sentence', async () => {
     mockGetCleanupPolicy.mockResolvedValue({
       ...POLICY,
-      intervalHours: 12,
+      time: '05:30',
+      days: [1, 3, 5],
       minAgeHours: 72,
       categories: { ...CATEGORIES, containers: true },
     })
     renderPanel()
     const copy = await screen.findByTestId('auto-cleanup-copy')
     expect(copy).toHaveTextContent(
-      'Every 12 h removes dangling images, build cache and stopped containers older than 72 h.',
+      'Runs at 05:30 on Mon, Wed and Fri and removes dangling images, build cache and stopped containers older than 72 h.',
     )
     expect(copy).toHaveTextContent('Never removed automatically: unused tagged images, volumes, networks.')
   })
@@ -351,10 +354,10 @@ describe('AutoCleanupPanel: Edit schedule is a dialog (real Radix)', () => {
     const { invalidate } = renderPanel()
     fireEvent.click(await screen.findByRole('button', { name: 'Edit schedule' }))
     const dialog = await screen.findByRole('dialog', { name: 'Edit schedule' })
-    fireEvent.change(within(dialog).getByLabelText('Run every (hours)'), { target: { value: '12' } })
+    fireEvent.change(within(dialog).getByLabelText('Time of day'), { target: { value: '05:30' } })
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save cleanup schedule' }))
 
-    await waitFor(() => expect(mockUpdateCleanupPolicy).toHaveBeenCalledWith({ intervalHours: 12 }))
+    await waitFor(() => expect(mockUpdateCleanupPolicy).toHaveBeenCalledWith({ time: '05:30' }))
     for (const key of [queryKeys.settings.dockerCleanup(), queryKeys.resources.cleanupPreview()]) {
       await waitFor(() => expect(invalidate).toHaveBeenCalledWith({ queryKey: key }))
     }

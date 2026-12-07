@@ -49,100 +49,68 @@ func newTestBackupScheduler(t *testing.T, runner backupRunner) *BackupSchedulerS
 }
 
 // TestBackupScheduler_StartIsRunning verifies that IsRunning returns true
-// immediately after Start and false after Stop.
+// immediately after StartScheduled and false after Stop.
 func TestBackupScheduler_StartIsRunning(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		runner := &fakeBackupRunner{}
 		svc := newTestBackupScheduler(t, runner)
 
-		svc.Start(100 * time.Millisecond)
-		assert.True(t, svc.IsRunning(), "IsRunning should be true after Start")
+		svc.StartScheduled(everyDayBackup(2, 0))
+		assert.True(t, svc.IsRunning(), "IsRunning should be true after StartScheduled")
 
 		svc.Stop()
 		assert.False(t, svc.IsRunning(), "IsRunning should be false after Stop")
 	})
 }
 
-// TestBackupScheduler_RestartLifecycle verifies Start → Stop → Start → Stop.
+// TestBackupScheduler_RestartLifecycle verifies StartScheduled → Stop →
+// StartScheduled → Stop: a stopped scheduler can be armed again.
 func TestBackupScheduler_RestartLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		runner := &fakeBackupRunner{}
 		svc := newTestBackupScheduler(t, runner)
 
-		svc.Start(100 * time.Millisecond)
+		svc.StartScheduled(everyDayBackup(2, 0))
 		assert.True(t, svc.IsRunning())
 
 		svc.Stop()
 		assert.False(t, svc.IsRunning())
 
-		// Restart via the Restart helper.
-		svc.Restart(100 * time.Millisecond)
-		assert.True(t, svc.IsRunning(), "IsRunning should be true after Restart")
+		svc.StartScheduled(everyDayBackup(3, 0))
+		assert.True(t, svc.IsRunning(), "IsRunning should be true after arming again")
 
 		svc.Stop()
 		assert.False(t, svc.IsRunning())
 	})
 }
 
-// TestBackupScheduler_TickTriggersRunBackup verifies that RunBackup is called
-// exactly twice after 2.5 tick intervals of a 20ms ticker: ticks land at
-// 20ms and 40ms; the third (60ms) has not arrived by 50ms. This replaces the
-// original real-time assert.Eventually(">= 1 within 2s"), which could only
-// ever prove "at least one eventually" — under the fake clock the exact tick
-// count is knowable and asserting it is strictly stronger: it also catches a
-// ticker that fires too often (e.g. a duplicate Start) or too rarely.
+// sleepPastFires arms sched and sleeps until half a day after its first fire
+// plus extraDays more whole days, so exactly 1+extraDays fires have landed:
+// the first, then one a day. Fires are a day apart, so the half-day offset
+// keeps the sleep well clear of any fire instant. The synctest bubble starts
+// on 2000-01-01, away from any DST transition.
+func sleepPastFires(t *testing.T, svc *BackupSchedulerService, sched DailySchedule, extraDays int) {
+	t.Helper()
+	first, ok := sched.NextAfter(time.Now())
+	require.True(t, ok)
+	svc.StartScheduled(sched)
+	time.Sleep(time.Until(first) + time.Duration(extraDays)*24*time.Hour + 12*time.Hour)
+}
+
+// TestBackupScheduler_TickTriggersRunBackup verifies that the timer keeps
+// firing once a day: exactly two backups by a day and a half after the first
+// fire. Exact, not "at least one": it also catches a timer that fires too
+// often (a duplicate arm) or stops after the first fire.
 func TestBackupScheduler_TickTriggersRunBackup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		runner := &fakeBackupRunner{}
 		svc := newTestBackupScheduler(t, runner)
 
-		const interval = 20 * time.Millisecond
-		svc.Start(interval)
-
-		time.Sleep(interval*2 + interval/2) // 50ms: past the 2nd tick (40ms), short of the 3rd (60ms)
+		sleepPastFires(t, svc, everyDayBackup(0, 1), 1)
 		assert.Equal(t, int32(2), runner.callCount.Load(),
-			"a 20ms ticker must have fired exactly twice by 50ms (20ms, 40ms)")
+			"an every-day schedule must have fired exactly twice by a day and a half after its first fire")
 
 		svc.Stop()
-	})
-}
-
-// TestBackupScheduler_RunBackupReceivesCorrectArgs verifies that RunBackup is
-// called with nil stackIDs, dryRun=false, and trigger="scheduled".
-func TestBackupScheduler_RunBackupReceivesCorrectArgs(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		type callArgs struct {
-			stackIDs []string
-			dryRun   bool
-			trigger  string
-		}
-		calls := make(chan callArgs, 4)
-
-		runner := &fakeBackupRunner{
-			runFn: func(ctx context.Context, stackIDs []string, dryRun bool, trigger string, out chan<- StreamLine) (*models.BackupRun, error) {
-				calls <- callArgs{stackIDs: stackIDs, dryRun: dryRun, trigger: trigger}
-				return &models.BackupRun{ID: "test-run", Status: "success"}, nil
-			},
-		}
-		svc := newTestBackupScheduler(t, runner)
-
-		svc.Start(20 * time.Millisecond)
-
-		// A direct blocking receive, not a poll: both calls and the timeout
-		// are bubble channels, so the bubble's clock advances straight to
-		// whichever fires first — here always calls, at the first 20ms tick.
-		var got callArgs
-		select {
-		case got = <-calls:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timeout waiting for RunBackup call")
-		}
-
-		svc.Stop()
-
-		assert.Nil(t, got.stackIDs, "stackIDs should be nil (all enabled policies)")
-		assert.False(t, got.dryRun, "dryRun should be false for scheduled runs")
-		assert.Equal(t, "scheduled", got.trigger)
 	})
 }
 
@@ -166,7 +134,7 @@ func TestBackupScheduler_DoubleStopIsSafe(t *testing.T) {
 		runner := &fakeBackupRunner{}
 		svc := newTestBackupScheduler(t, runner)
 
-		svc.Start(100 * time.Millisecond)
+		svc.StartScheduled(everyDayBackup(2, 0))
 		svc.Stop()
 		svc.Stop() // second Stop must be safe
 
@@ -174,30 +142,20 @@ func TestBackupScheduler_DoubleStopIsSafe(t *testing.T) {
 	})
 }
 
-// TestBackupScheduler_BusyGuardSkipsTick verifies that when RunBackup takes
-// longer than one tick interval, the scheduler does NOT stack up multiple
-// concurrent cycles (single-flight guard).
-// Demonstrates: the beginCycle single-flight guard, not merely "no crash under
-// load" — several ticks land while the first RunBackup call is still blocked,
-// and every one of them is rejected rather than queued or run concurrently.
-// The 15ms-interval/60ms-sleep numbers are unchanged from the original, but
-// their meaning changes from "let some load-dependent number of ticks fire"
-// (3, 4, or 5 depending on real scheduling) to an exact, arithmetic fact under
-// the fake clock: the blocking call is admitted on the tick at 15ms; three
-// more ticks land strictly before the 60ms sleep ends, at 30ms, 45ms, and
-// 60ms itself is excluded because sleeping exactly 4 intervals from entry
-// would race the loop's own tick at that same instant (see
-// TestApplyTimer_FiresAndAppliesCachedUpdates for why: a boundary-exact sleep
-// leaves the outcome dependent on which of two simultaneously-ready bubble
-// goroutines runs first) — so the sleep is offset by half an interval to land
-// clear of that boundary, and exactly 3 skips are asserted, not "at least
-// one."
+// TestBackupScheduler_BusyGuardSkipsTick verifies that a fire landing while a
+// cycle still runs is skipped, not stacked: the single-flight guard driven by
+// the real timer goroutine, where TestBackupScheduler_BeginCycleGuards calls
+// the guard directly.
+//
+// The blocking RunBackup ignores its context on purpose. The cycle's own
+// timeout (backupCycleTimeout) cancels that context two hours in, and a run
+// that honoured it would end long before the next day's fire; one that does
+// not keeps the cycle running, which is the state the guard exists for. The
+// first fire admits the cycle; the next three, a day apart, land while it is
+// still running and each is rejected.
 func TestBackupScheduler_BusyGuardSkipsTick(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// blockUntil is closed by the test to unblock the long-running RunBackup.
 		blockUntil := make(chan struct{})
-
-		entered := make(chan struct{}, 1)
 		var concurrent atomic.Int32
 		var maxConcurrent atomic.Int32
 
@@ -205,72 +163,35 @@ func TestBackupScheduler_BusyGuardSkipsTick(t *testing.T) {
 			runFn: func(ctx context.Context, stackIDs []string, dryRun bool, trigger string, out chan<- StreamLine) (*models.BackupRun, error) {
 				n := concurrent.Add(1)
 				defer concurrent.Add(-1)
-
-				// Track the peak concurrency seen.
 				for {
 					old := maxConcurrent.Load()
-					if n <= old {
-						break
-					}
-					if maxConcurrent.CompareAndSwap(old, n) {
+					if n <= old || maxConcurrent.CompareAndSwap(old, n) {
 						break
 					}
 				}
-
-				// Signal first entry.
-				select {
-				case entered <- struct{}{}:
-				default:
-				}
-
-				// Block until the test releases us or context is cancelled.
-				select {
-				case <-blockUntil:
-				case <-ctx.Done():
-				}
+				<-blockUntil
 				return &models.BackupRun{Status: "success"}, nil
 			},
 		}
 
 		svc, logs := newLoggingBackupScheduler(t, runner)
 
-		const interval = 15 * time.Millisecond
-		svc.Start(interval)
+		sleepPastFires(t, svc, everyDayBackup(0, 1), 3)
 
-		// A direct blocking receive: the bubble advances straight to the
-		// first tick (15ms), which admits the cycle and signals entered.
-		select {
-		case <-entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("timeout: first RunBackup never called")
-		}
-
-		// Three more ticks (30ms, 45ms, 60ms-minus-epsilon) land while the
-		// first cycle is still blocked; see the doc comment for the exact
-		// arithmetic and the boundary-race reason for the half-interval offset.
-		time.Sleep(3*interval + interval/2)
-
-		// Unblock and stop.
 		close(blockUntil)
 		svc.Stop()
 
-		// Verify peak concurrency never exceeded 1.
+		assert.Equal(t, int32(1), runner.callCount.Load(), "only the first fire may start a backup")
 		assert.Equal(t, int32(1), maxConcurrent.Load(),
 			"concurrent cycles must not exceed 1 (single-flight guard)")
 		assert.Equal(t, 3, strings.Count(logs.String(), "Backup cycle still running; skipping tick"),
-			"exactly 3 ticks must have been rejected by the guard while the first cycle was blocked")
+			"exactly 3 fires must have been rejected by the guard while the first cycle was blocked")
 	})
 }
 
 // TestBackupScheduler_ErrBackupUnavailableIsHandled verifies that the scheduler
-// continues running (does not crash) when RunBackup returns ErrBackupUnavailable.
-//
-// Exactly 2 calls by 50ms (2.5 intervals of the 20ms ticker: ticks at 20ms and
-// 40ms, with the 3rd at 60ms not yet reached) replaces the original
-// assert.Eventually(">= 2 within 2s"), for the same reason as
-// TestBackupScheduler_TickTriggersRunBackup: under a real ticker "at least 2"
-// was the strongest claim a poll could make; under the fake clock the exact
-// count is knowable and is the stronger, more specific claim.
+// keeps firing when RunBackup returns ErrBackupUnavailable: exactly two calls
+// by a day and a half after the first fire.
 func TestBackupScheduler_ErrBackupUnavailableIsHandled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var callCount atomic.Int32
@@ -282,12 +203,9 @@ func TestBackupScheduler_ErrBackupUnavailableIsHandled(t *testing.T) {
 		}
 
 		svc := newTestBackupScheduler(t, runner)
-		const interval = 20 * time.Millisecond
-		svc.Start(interval)
-
-		time.Sleep(interval*2 + interval/2) // 50ms: past the 2nd tick, short of the 3rd
+		sleepPastFires(t, svc, everyDayBackup(0, 1), 1)
 		assert.Equal(t, int32(2), callCount.Load(),
-			"scheduler must keep ticking after ErrBackupUnavailable: exactly 2 ticks by 50ms")
+			"scheduler must keep firing after ErrBackupUnavailable: exactly 2 fires")
 
 		svc.Stop()
 		assert.False(t, svc.IsRunning())
@@ -483,8 +401,9 @@ func TestBackupScheduler_ScheduledModeFiresAndRearms(t *testing.T) {
 	})
 }
 
-// TestBackupScheduler_ScheduledModeUsesCorrectRunBackupArgs verifies the
-// scheduled path calls RunBackup exactly as the ticker path does.
+// TestBackupScheduler_ScheduledModeUsesCorrectRunBackupArgs verifies that
+// RunBackup is called with nil stackIDs, dryRun=false and the scheduled
+// trigger.
 func TestBackupScheduler_ScheduledModeUsesCorrectRunBackupArgs(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		type callArgs struct {
@@ -558,7 +477,7 @@ func TestBackupScheduler_StopDuringScheduledWaitIsPrompt(t *testing.T) {
 }
 
 // TestBackupScheduler_ScheduledDoubleStopAndRestartAreSafe covers the
-// lifecycle transitions between the two modes.
+// lifecycle transitions: double Stop, re-arm after Stop, re-arm while running.
 func TestBackupScheduler_ScheduledDoubleStopAndRestartAreSafe(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		runner := &fakeBackupRunner{}
@@ -570,11 +489,10 @@ func TestBackupScheduler_ScheduledDoubleStopAndRestartAreSafe(t *testing.T) {
 		svc.Stop()
 		assert.False(t, svc.IsRunning())
 
-		// scheduled → interval → scheduled, each replacing the other cleanly.
-		svc.Start(time.Hour)
+		// Arming again replaces the stopped schedule cleanly, and arming while
+		// running replaces the running one.
+		svc.StartScheduled(everyDayBackup(1, 0))
 		assert.True(t, svc.IsRunning())
-		_, ok := svc.nextFireAt()
-		assert.False(t, ok, "interval mode must not report an armed schedule instant")
 
 		svc.StartScheduled(everyDayBackup(4, 15))
 		assert.True(t, svc.IsRunning())
@@ -587,8 +505,8 @@ func TestBackupScheduler_ScheduledDoubleStopAndRestartAreSafe(t *testing.T) {
 	})
 }
 
-// TestBackupScheduler_BeginCycleGuards exercises the single shared guard both
-// the ticker and the timer path funnel through. All three outcomes are
+// TestBackupScheduler_BeginCycleGuards exercises the single guard every timer
+// fire funnels through. All three outcomes are
 // asserted, because a guard tested only in the case that must fire would pass
 // on a build with no guard at all.
 //
@@ -627,209 +545,161 @@ func TestBackupScheduler_BeginCycleGuards(t *testing.T) {
 }
 
 // ============================================================
-// BackupService.StartScheduler / NextRunAt mode branching — agent-os-mtbo.3
+// BackupService.StartScheduler / NextRunAt — agent-os-27xld
 //
-// These live here rather than in backup_test.go because they are about the
-// scheduler, and they are deliberately written in ATTACK/CONTROL pairs: the
-// interval-zero guards are the defect this task exists to remove, and a test
-// asserting only that scheduled mode starts would pass just as happily on a
-// build that ignored ScheduleMode entirely.
+// Written in ON/OFF pairs on one instrument: a test asserting only that an
+// enabled schedule starts would pass just as happily on a build that ignored
+// the switch entirely.
 // ============================================================
 
-// TestStartScheduler_ScheduledModeStartsWithZeroInterval is the ATTACK half.
-// An operator who switches to a fixed time will plausibly zero the interval.
-func TestStartScheduler_ScheduledModeStartsWithZeroInterval(t *testing.T) {
-	t.Parallel()
-
+// newSchedulerTestSvc builds a BackupService with a fake scheduler, the
+// settings rows given, and a captured logger.
+func newSchedulerTestSvc(t *testing.T, rows map[string]string) (*BackupService, *fakeScheduler, *syncBuffer) {
+	t.Helper()
 	db := newBackupTestDB(t)
-	require.NoError(t, db.SetSetting("backup_schedule_mode", ScheduleModeScheduled))
-	require.NoError(t, db.SetSetting("backup_schedule_time", "02:00"))
-	require.NoError(t, db.SetSetting("backup_schedule_days", "1,3,5"))
-	// backup_schedule_interval deliberately unset → resolves to 0.
-
-	docker := &fakeDocker{}
+	for k, v := range rows {
+		require.NoError(t, db.SetSetting(k, v))
+	}
 	runner := &fakeRunner{}
-	svc := buildSvc(t, db, docker, runner, runner)
-
+	svc := buildSvc(t, db, &fakeDocker{}, runner, runner)
+	logs := &syncBuffer{}
+	svc.logger = slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	sched := &fakeScheduler{}
 	svc.SetScheduler(sched)
+	return svc, sched, logs
+}
+
+// TestStartScheduler_OnArmsTheStoredSchedule is the ON half: the switch on
+// arms the stored time and days.
+func TestStartScheduler_OnArmsTheStoredSchedule(t *testing.T) {
+	t.Parallel()
+
+	svc, sched, _ := newSchedulerTestSvc(t, map[string]string{
+		"backup_schedule_enabled": "true",
+		"backup_schedule_time":    "02:00",
+		"backup_schedule_days":    "1,3,5",
+	})
 	svc.StartScheduler()
 
 	got := sched.lastScheduled()
-	require.NotNil(t, got, "scheduled mode with a zero interval MUST still start the scheduler")
+	require.NotNil(t, got, "scheduled backups switched on MUST start the scheduler")
 	assert.Equal(t, 2, got.Hour)
 	assert.Equal(t, 0, got.Minute)
 	assert.Equal(t, []time.Weekday{time.Monday, time.Wednesday, time.Friday}, got.Days)
 	assert.True(t, svc.SchedulerRunning(), "schedulerActive must be true so status reports it")
 }
 
-// TestStartScheduler_IntervalModeDoesNotStartWithZeroInterval is the CONTROL
-// half: the historical "0 = disabled" rule must survive untouched, on the same
-// instrument as the test above.
-func TestStartScheduler_IntervalModeDoesNotStartWithZeroInterval(t *testing.T) {
+// TestStartScheduler_OffArmsNothing is the OFF half, on the same instrument:
+// a stored schedule with the switch off must not run.
+func TestStartScheduler_OffArmsNothing(t *testing.T) {
 	t.Parallel()
 
-	db := newBackupTestDB(t)
-	require.NoError(t, db.SetSetting("backup_schedule_mode", ScheduleModeInterval))
-	// backup_schedule_interval deliberately unset → resolves to 0.
-
-	docker := &fakeDocker{}
-	runner := &fakeRunner{}
-	svc := buildSvc(t, db, docker, runner, runner)
-
-	sched := &fakeScheduler{}
-	svc.SetScheduler(sched)
+	svc, sched, _ := newSchedulerTestSvc(t, map[string]string{
+		"backup_schedule_enabled": "false",
+		"backup_schedule_time":    "02:00",
+		"backup_schedule_days":    "1,3,5",
+	})
 	svc.StartScheduler()
 
 	sched.mu.Lock()
 	started := sched.started
 	sched.mu.Unlock()
-	assert.False(t, started, "interval mode with a zero interval must stay disabled")
-	assert.Nil(t, sched.lastScheduled(), "interval mode must never take the scheduled path")
+	assert.False(t, started, "scheduled backups switched off must not start the scheduler")
+	assert.False(t, svc.SchedulerRunning())
+	assert.Nil(t, svc.NextRunAt(), "nothing is scheduled, so there is no next run")
+}
+
+// TestStartScheduler_FreshInstallArmsNothing: with no setting and no env var
+// at all, scheduled backups are off, as they were before (interval 0).
+func TestStartScheduler_FreshInstallArmsNothing(t *testing.T) {
+	t.Parallel()
+
+	svc, sched, _ := newSchedulerTestSvc(t, nil)
+	svc.StartScheduler()
+
+	assert.Nil(t, sched.lastScheduled(), "a fresh install must not schedule backups")
 	assert.False(t, svc.SchedulerRunning())
 }
 
-// TestStartScheduler_DefaultModeIsInterval verifies that an install with no
-// mode row behaves exactly as it did before this change.
-func TestStartScheduler_DefaultModeIsInterval(t *testing.T) {
-	t.Parallel()
-
-	db := newBackupTestDB(t)
-	require.NoError(t, db.SetSetting("backup_schedule_interval", "45"))
-	// backup_schedule_mode deliberately unset → defaults to interval.
-
-	docker := &fakeDocker{}
-	runner := &fakeRunner{}
-	svc := buildSvc(t, db, docker, runner, runner)
-
-	sched := &fakeScheduler{}
-	svc.SetScheduler(sched)
-	svc.StartScheduler()
-
-	sched.mu.Lock()
-	interval := sched.interval
-	started := sched.started
-	sched.mu.Unlock()
-	assert.True(t, started)
-	assert.Equal(t, 45*time.Minute, interval, "the ticker path must be unchanged")
-	assert.Nil(t, sched.lastScheduled())
-}
-
-// TestStartScheduler_InvalidStoredScheduleFallsBackToInterval covers finding D:
+// TestStartScheduler_InvalidStoredScheduleFallsBackToDefault covers finding D:
 // silence is the worst outcome for a backup feature, so a corrupt schedule row
-// must degrade to interval mode rather than to not running.
-func TestStartScheduler_InvalidStoredScheduleFallsBackToInterval(t *testing.T) {
+// must degrade to the default schedule rather than to not running, and say so.
+func TestStartScheduler_InvalidStoredScheduleFallsBackToDefault(t *testing.T) {
 	t.Parallel()
 
-	db := newBackupTestDB(t)
-	require.NoError(t, db.SetSetting("backup_schedule_mode", ScheduleModeScheduled))
-	require.NoError(t, db.SetSetting("backup_schedule_time", "25:99"))
-	require.NoError(t, db.SetSetting("backup_schedule_interval", "30"))
+	for name, rows := range map[string]map[string]string{
+		"time": {"backup_schedule_enabled": "true", "backup_schedule_time": "25:99", "backup_schedule_days": "1"},
+		"days": {"backup_schedule_enabled": "true", "backup_schedule_time": "05:00", "backup_schedule_days": "9"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			svc, sched, logs := newSchedulerTestSvc(t, rows)
+			svc.StartScheduler()
 
-	docker := &fakeDocker{}
-	runner := &fakeRunner{}
-	svc := buildSvc(t, db, docker, runner, runner)
+			got := sched.lastScheduled()
+			require.NotNil(t, got, "an unparseable schedule must not silence backups")
+			assert.Equal(t, defaultBackupSchedule, *got, "it must fall back to 02:00 every day")
+			assert.True(t, svc.SchedulerRunning())
+			assert.Contains(t, logs.String(), "Invalid stored backup schedule; backing up at the default time instead")
+			assert.Contains(t, logs.String(), "level=ERROR")
+		})
+	}
+}
 
-	sched := &fakeScheduler{}
-	svc.SetScheduler(sched)
+// TestStartScheduler_ValidScheduleLogsNoFallback is the control for the test
+// above: the fallback line must not fire on a good schedule.
+func TestStartScheduler_ValidScheduleLogsNoFallback(t *testing.T) {
+	t.Parallel()
+
+	svc, _, logs := newSchedulerTestSvc(t, map[string]string{"backup_schedule_enabled": "true"})
 	svc.StartScheduler()
-
-	sched.mu.Lock()
-	started := sched.started
-	interval := sched.interval
-	sched.mu.Unlock()
-	assert.True(t, started, "an unparseable schedule must not silence backups")
-	assert.Equal(t, 30*time.Minute, interval, "it must fall back to the configured interval")
-	assert.Nil(t, sched.lastScheduled(), "the scheduled path must not be taken with a bad schedule")
-	assert.True(t, svc.SchedulerRunning())
+	assert.NotContains(t, logs.String(), "Invalid stored backup schedule")
 }
 
-// TestStartScheduler_InvalidStoredDaysFallsBackToInterval is the weekday half
-// of the same fallback.
-func TestStartScheduler_InvalidStoredDaysFallsBackToInterval(t *testing.T) {
+// TestNextRunAt_ReportsTheStoredSchedule: the next run is the schedule's next
+// instant, whatever the last run was.
+func TestNextRunAt_ReportsTheStoredSchedule(t *testing.T) {
 	t.Parallel()
 
-	db := newBackupTestDB(t)
-	require.NoError(t, db.SetSetting("backup_schedule_mode", ScheduleModeScheduled))
-	require.NoError(t, db.SetSetting("backup_schedule_days", "9"))
-	require.NoError(t, db.SetSetting("backup_schedule_interval", "15"))
-
-	docker := &fakeDocker{}
-	runner := &fakeRunner{}
-	svc := buildSvc(t, db, docker, runner, runner)
-
-	sched := &fakeScheduler{}
-	svc.SetScheduler(sched)
+	svc, _, _ := newSchedulerTestSvc(t, map[string]string{
+		"backup_schedule_enabled": "true",
+		"backup_schedule_time":    "05:45",
+	})
 	svc.StartScheduler()
-
-	sched.mu.Lock()
-	interval := sched.interval
-	sched.mu.Unlock()
-	assert.Equal(t, 15*time.Minute, interval)
-	assert.Nil(t, sched.lastScheduled())
-}
-
-// TestNextRunAt_ScheduledModeUsesScheduleWithZeroInterval is the explicit
-// sibling of TestNextRunAt_NilWhenIntervalZero, which encodes the assumption
-// this task removes.
-func TestNextRunAt_ScheduledModeUsesScheduleWithZeroInterval(t *testing.T) {
-	t.Parallel()
-
-	db := newBackupTestDB(t)
-	require.NoError(t, db.SetSetting("backup_schedule_mode", ScheduleModeScheduled))
-	require.NoError(t, db.SetSetting("backup_schedule_time", "03:30"))
-	// backup_schedule_interval deliberately unset → 0.
-
-	docker := &fakeDocker{}
-	runner := &fakeRunner{}
-	svc := buildSvc(t, db, docker, runner, runner)
-
-	sched := &fakeScheduler{}
-	svc.SetScheduler(sched)
-	svc.schedulerActive.Store(true)
-
-	next := svc.NextRunAt()
-	require.NotNil(t, next, "scheduled mode must report a next run even with a zero interval")
-	assert.Equal(t, 3, next.Hour())
-	assert.Equal(t, 30, next.Minute())
-	assert.True(t, next.After(time.Now()))
-}
-
-// TestNextRunAt_ScheduledModeIgnoresLastRun proves NextRunAt switched estimator:
-// in scheduled mode the last run's finish time is irrelevant.
-func TestNextRunAt_ScheduledModeIgnoresLastRun(t *testing.T) {
-	t.Parallel()
-
-	db := newBackupTestDB(t)
-	require.NoError(t, db.SetSetting("backup_schedule_mode", ScheduleModeScheduled))
-	require.NoError(t, db.SetSetting("backup_schedule_time", "05:45"))
-	require.NoError(t, db.SetSetting("backup_schedule_interval", "10"))
-
-	docker := &fakeDocker{}
-	runner := &fakeRunner{}
-	svc := buildSvc(t, db, docker, runner, runner)
-	svc.schedulerActive.Store(true)
 
 	next := svc.NextRunAt()
 	require.NotNil(t, next)
-	assert.Equal(t, 5, next.Hour(), "scheduled mode must not use last-run-plus-interval")
+	assert.Equal(t, 5, next.Hour())
 	assert.Equal(t, 45, next.Minute())
+	assert.True(t, next.After(time.Now()))
 }
 
-// TestNextRunAt_ScheduledModeNilWhenScheduleInvalid: a misconfigured schedule
-// has no next instant to display.
-func TestNextRunAt_ScheduledModeNilWhenScheduleInvalid(t *testing.T) {
+// TestNextRunAt_NilWhenSwitchedOffWhileActive: a scheduler still marked
+// active (the switch was turned off and the re-arm has not landed yet)
+// reports no next run rather than one that will not happen.
+func TestNextRunAt_NilWhenSwitchedOffWhileActive(t *testing.T) {
 	t.Parallel()
 
-	db := newBackupTestDB(t)
-	require.NoError(t, db.SetSetting("backup_schedule_mode", ScheduleModeScheduled))
-	require.NoError(t, db.SetSetting("backup_schedule_days", ""))
-	require.NoError(t, db.SetSetting("backup_schedule_time", "notatime"))
-
-	docker := &fakeDocker{}
-	runner := &fakeRunner{}
-	svc := buildSvc(t, db, docker, runner, runner)
+	svc, _, _ := newSchedulerTestSvc(t, map[string]string{"backup_schedule_enabled": "false"})
 	svc.schedulerActive.Store(true)
+	assert.Nil(t, svc.NextRunAt())
+}
 
-	assert.Nil(t, svc.NextRunAt(), "an unparseable schedule has no next run to report")
+// TestNextRunAt_InvalidScheduleReportsTheDefault: NextRunAt and the fallback
+// StartScheduler arms come from one function, so they report the same
+// instant: 02:00, not nothing.
+func TestNextRunAt_InvalidScheduleReportsTheDefault(t *testing.T) {
+	t.Parallel()
+
+	svc, _, _ := newSchedulerTestSvc(t, map[string]string{
+		"backup_schedule_enabled": "true",
+		"backup_schedule_days":    "",
+		"backup_schedule_time":    "notatime",
+	})
+	svc.StartScheduler()
+
+	next := svc.NextRunAt()
+	require.NotNil(t, next, "the default schedule is running, so it has a next run")
+	assert.Equal(t, 2, next.Hour())
+	assert.Equal(t, 0, next.Minute())
 }

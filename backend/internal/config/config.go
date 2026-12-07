@@ -100,13 +100,18 @@ type Config struct {
 	UpdateTimeout  time.Duration
 
 	// Backup / restic env-var fallbacks (DB settings take precedence at runtime).
-	ResticRepository       string
-	ResticPassword         string
-	BackupKeepDaily        string
-	BackupKeepWeekly       string
-	BackupKeepMonthly      string
-	BackupKeepYearly       string
-	BackupAutoPrune        string
+	ResticRepository      string
+	ResticPassword        string
+	BackupKeepDaily       string
+	BackupKeepWeekly      string
+	BackupKeepMonthly     string
+	BackupKeepYearly      string
+	BackupAutoPrune       string
+	BackupScheduleEnabled string
+	// BackupScheduleInterval and BackupScheduleMode are the retired interval
+	// scheduler's settings. They are read only to decide whether scheduled
+	// backups are on when neither backup_schedule_enabled nor
+	// BACKUP_SCHEDULE_ENABLED says (agent-os-27xld).
 	BackupScheduleInterval string
 	BackupScheduleMode     string
 	BackupScheduleTime     string
@@ -239,6 +244,7 @@ func Load() (*Config, error) {
 	cfg.BackupKeepMonthly = os.Getenv("BACKUP_KEEP_MONTHLY")
 	cfg.BackupKeepYearly = os.Getenv("BACKUP_KEEP_YEARLY")
 	cfg.BackupAutoPrune = os.Getenv("BACKUP_AUTO_PRUNE")
+	cfg.BackupScheduleEnabled = os.Getenv("BACKUP_SCHEDULE_ENABLED")
 	cfg.BackupScheduleInterval = os.Getenv("BACKUP_SCHEDULE_INTERVAL")
 	cfg.BackupScheduleMode = os.Getenv("BACKUP_SCHEDULE_MODE")
 	cfg.BackupScheduleTime = os.Getenv("BACKUP_SCHEDULE_TIME")
@@ -266,6 +272,7 @@ func Load() (*Config, error) {
 	}
 
 	validateVolumePathIdentity(cfg)
+	warnRetiredBackupScheduleEnv(cfg)
 
 	//nolint:gosec // slog's structured key-value logging stores each field separately rather than concatenating into the message text, so a value can't forge a new log line the way string-built log messages can
 	slog.Info("Configuration loaded",
@@ -279,6 +286,22 @@ func Load() (*Config, error) {
 	)
 
 	return cfg, nil
+}
+
+// warnRetiredBackupScheduleEnv says once, at boot, that BACKUP_SCHEDULE_INTERVAL
+// and BACKUP_SCHEDULE_MODE no longer choose how often backups run: scheduled
+// backups run only at BACKUP_SCHEDULE_TIME on BACKUP_SCHEDULE_DAYS
+// (agent-os-27xld). They still count when nothing else says whether scheduled
+// backups are on, so the line says that too.
+func warnRetiredBackupScheduleEnv(cfg *Config) {
+	if cfg.BackupScheduleInterval == "" && cfg.BackupScheduleMode == "" {
+		return
+	}
+	//nolint:gosec // structured slog fields, as at "Configuration loaded" below
+	slog.Warn("BACKUP_SCHEDULE_INTERVAL and BACKUP_SCHEDULE_MODE are retired: scheduled backups now run only at BACKUP_SCHEDULE_TIME (default 02:00) on BACKUP_SCHEDULE_DAYS (default every day). Until BACKUP_SCHEDULE_ENABLED or the saved setting says otherwise, an interval above 0 or mode \"scheduled\" keeps them on. Set BACKUP_SCHEDULE_ENABLED and remove the two retired variables.",
+		"backup_schedule_interval", cfg.BackupScheduleInterval,
+		"backup_schedule_mode", cfg.BackupScheduleMode,
+	)
 }
 
 // parseTimeout parses raw, the value of env, as a Go duration ("90s", "10m"),

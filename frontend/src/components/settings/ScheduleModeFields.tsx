@@ -2,25 +2,9 @@ import type { ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { WEEKDAYS } from '@/lib/format'
 
-/**
- * Display order is Monday first because that is how people read a week, but the
- * VALUES are Go weekday ints where Sunday is 0. The two do not line up, and that
- * mismatch is deliberate: the wire contract is Go's, the reading order is not.
- */
-const WEEKDAYS: { value: number; label: string; short: string }[] = [
-  { value: 1, label: 'Monday', short: 'Mon' },
-  { value: 2, label: 'Tuesday', short: 'Tue' },
-  { value: 3, label: 'Wednesday', short: 'Wed' },
-  { value: 4, label: 'Thursday', short: 'Thu' },
-  { value: 5, label: 'Friday', short: 'Fri' },
-  { value: 6, label: 'Saturday', short: 'Sat' },
-  { value: 0, label: 'Sunday', short: 'Sun' },
-]
-
-export interface ScheduleModeFieldsProps {
-  mode: 'interval' | 'scheduled'
-  onModeChange: (mode: 'interval' | 'scheduled') => void
+export interface ScheduleTimeDaysFieldsProps {
   /** "HH:MM" */
   time: string
   onTimeChange: (time: string) => void
@@ -29,26 +13,38 @@ export interface ScheduleModeFieldsProps {
   onDaysChange: (days: number[]) => void
   serverTimezone: string
   serverTimeOffset: string
-  intervalLabel: string
-  /** Give this node the id `${idPrefix}-interval` so intervalLabel labels it. */
-  intervalControl: ReactNode
   /** Namespaces every id, so two instances can sit on one page. */
   idPrefix: string
 }
 
-export function ScheduleModeFields({
-  mode,
-  onModeChange,
+/**
+ * Says which clock the times are read on. Shown under every schedule, so the
+ * time field never reads as the browser's own zone.
+ */
+function ServerTimezoneNote({
+  serverTimezone,
+  serverTimeOffset,
+}: Pick<ScheduleTimeDaysFieldsProps, 'serverTimezone' | 'serverTimeOffset'>) {
+  return (
+    <p className="text-xs text-muted-foreground">
+      Times are in {serverTimezone} ({serverTimeOffset}), the server&apos;s own clock.
+    </p>
+  )
+}
+
+/**
+ * A time of day and the weekdays it runs on. Backup schedules, automatic Docker
+ * cleanup and ScheduleModeFields' set-time half all use it (agent-os-27xld).
+ */
+export function ScheduleTimeDaysFields({
   time,
   onTimeChange,
   days,
   onDaysChange,
   serverTimezone,
   serverTimeOffset,
-  intervalLabel,
-  intervalControl,
   idPrefix,
-}: ScheduleModeFieldsProps) {
+}: ScheduleTimeDaysFieldsProps) {
   const toggleDay = (value: number) => {
     const selected = days.includes(value)
     // Refuse to empty the set: a scheduled run with no days never fires.
@@ -58,6 +54,74 @@ export function ScheduleModeFields({
     onDaysChange(next.sort((a, b) => a - b))
   }
 
+  return (
+    <div className="space-y-4">
+      <div className="space-y-2">
+        <Label htmlFor={`${idPrefix}-time`}>Time of day</Label>
+        <Input
+          id={`${idPrefix}-time`}
+          type="time"
+          value={time}
+          onChange={(e) => onTimeChange(e.target.value)}
+          className="max-w-[10rem]"
+        />
+      </div>
+
+      <div className="space-y-2">
+        <Label id={`${idPrefix}-days-label`}>Days</Label>
+        <div
+          role="group"
+          aria-labelledby={`${idPrefix}-days-label`}
+          className="flex flex-wrap gap-2"
+        >
+          {WEEKDAYS.map((day) => {
+            const selected = days.includes(day.value)
+            return (
+              <Button
+                key={day.value}
+                type="button"
+                id={`${idPrefix}-day-${day.value}`}
+                aria-label={day.label}
+                aria-pressed={selected}
+                variant={selected ? 'default' : 'outline'}
+                size="sm"
+                className="w-14"
+                onClick={() => toggleDay(day.value)}
+              >
+                {day.short}
+              </Button>
+            )
+          })}
+        </div>
+        <p className="text-xs text-muted-foreground">Pick at least one day.</p>
+      </div>
+
+      <ServerTimezoneNote serverTimezone={serverTimezone} serverTimeOffset={serverTimeOffset} />
+    </div>
+  )
+}
+
+export interface ScheduleModeFieldsProps extends ScheduleTimeDaysFieldsProps {
+  mode: 'interval' | 'scheduled'
+  onModeChange: (mode: 'interval' | 'scheduled') => void
+  intervalLabel: string
+  /** Give this node the id `${idPrefix}-interval` so intervalLabel labels it. */
+  intervalControl: ReactNode
+}
+
+/**
+ * A choice between "every so often" and a set time. Only the update apply
+ * schedule still offers both; backups and cleanup run at a set time only and
+ * use ScheduleTimeDaysFields directly.
+ */
+export function ScheduleModeFields({
+  mode,
+  onModeChange,
+  intervalLabel,
+  intervalControl,
+  ...timeDays
+}: ScheduleModeFieldsProps) {
+  const { idPrefix } = timeDays
   return (
     <div className="space-y-4">
       <div className="space-y-2">
@@ -93,59 +157,19 @@ export function ScheduleModeFields({
       </div>
 
       {mode === 'interval' && (
-        <div className="space-y-2">
-          <Label htmlFor={`${idPrefix}-interval`}>{intervalLabel}</Label>
-          {intervalControl}
-        </div>
-      )}
-
-      {mode === 'scheduled' && (
         <>
           <div className="space-y-2">
-            <Label htmlFor={`${idPrefix}-time`}>Time of day</Label>
-            <Input
-              id={`${idPrefix}-time`}
-              type="time"
-              value={time}
-              onChange={(e) => onTimeChange(e.target.value)}
-              className="max-w-[10rem]"
-            />
+            <Label htmlFor={`${idPrefix}-interval`}>{intervalLabel}</Label>
+            {intervalControl}
           </div>
-
-          <div className="space-y-2">
-            <Label id={`${idPrefix}-days-label`}>Days</Label>
-            <div
-              role="group"
-              aria-labelledby={`${idPrefix}-days-label`}
-              className="flex flex-wrap gap-2"
-            >
-              {WEEKDAYS.map((day) => {
-                const selected = days.includes(day.value)
-                return (
-                  <Button
-                    key={day.value}
-                    type="button"
-                    id={`${idPrefix}-day-${day.value}`}
-                    aria-label={day.label}
-                    aria-pressed={selected}
-                    variant={selected ? 'default' : 'outline'}
-                    size="sm"
-                    className="w-14"
-                    onClick={() => toggleDay(day.value)}
-                  >
-                    {day.short}
-                  </Button>
-                )
-              })}
-            </div>
-            <p className="text-xs text-muted-foreground">Pick at least one day.</p>
-          </div>
+          <ServerTimezoneNote
+            serverTimezone={timeDays.serverTimezone}
+            serverTimeOffset={timeDays.serverTimeOffset}
+          />
         </>
       )}
 
-      <p className="text-xs text-muted-foreground">
-        Times are in {serverTimezone} ({serverTimeOffset}), the server&apos;s own clock.
-      </p>
+      {mode === 'scheduled' && <ScheduleTimeDaysFields {...timeDays} />}
     </div>
   )
 }

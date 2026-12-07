@@ -57,9 +57,8 @@ function makeSettings(overrides: Partial<{
   rcloneAvailable: boolean
   repoState: BackupSettings['repoState']
   repoStateMessage: string
-  scheduleIntervalMinutes: number
   rcloneTransfers: number
-  scheduleMode: 'interval' | 'scheduled'
+  scheduleEnabled: boolean
   scheduleTime: string
   scheduleDays: number[]
   serverTimezone: string
@@ -75,8 +74,7 @@ function makeSettings(overrides: Partial<{
     keepMonthly: 6,
     keepYearly: 0,
     autoPrune: true,
-    scheduleIntervalMinutes: 0,
-    scheduleMode: 'interval' as const,
+    scheduleEnabled: false,
     scheduleTime: '03:00',
     // Ascending Go weekday ints, 0 = Sunday. Every day, the server default.
     scheduleDays: [0, 1, 2, 3, 4, 5, 6],
@@ -602,7 +600,7 @@ describe('BackupSettingsContent — draft editing and discard', () => {
     fireEvent.change(await screen.findByLabelText('Remote'), { target: { value: 'myremote' } })
     fireEvent.change(screen.getByLabelText('Path on remote'), { target: { value: 'bucket/path' } })
     fireEvent.change(screen.getByLabelText('Parallel transfers'), { target: { value: '8' } })
-    fireEvent.change(screen.getByLabelText('Interval (minutes)'), { target: { value: '30' } })
+    fireEvent.click(screen.getByRole('switch', { name: 'Run scheduled backups' }))
     fireEvent.click(screen.getByRole('switch', { name: /sync to cloud after each backup/i }))
 
     fireEvent.click(screen.getByRole('button', { name: /save backup settings/i }))
@@ -613,7 +611,7 @@ describe('BackupSettingsContent — draft editing and discard', () => {
           rcloneRemote: 'myremote',
           rclonePath: 'bucket/path',
           rcloneTransfers: 8,
-          scheduleIntervalMinutes: 30,
+          scheduleEnabled: true,
           syncAfterBackup: true,
         }),
       )
@@ -632,7 +630,7 @@ describe('BackupSettingsContent — draft editing and discard', () => {
     expect(toggle).toHaveAttribute('aria-checked', 'true')
 
     // Control: an unrelated edit does not carry the untouched setting.
-    fireEvent.change(screen.getByLabelText('Interval (minutes)'), { target: { value: '30' } })
+    fireEvent.change(screen.getByLabelText('Parallel transfers'), { target: { value: '8' } })
     fireEvent.click(screen.getByRole('button', { name: /save backup settings/i }))
     await waitFor(() => expect(mockUpdateSettings).toHaveBeenCalledTimes(1))
     expect(mockUpdateSettings.mock.calls[0][0]).not.toHaveProperty('verifyWeekly')
@@ -965,28 +963,31 @@ describe('BackupSettingsContent — source badges', () => {
   })
 })
 
-describe('BackupSettingsContent — fixed-time schedule', () => {
-  /** Switch the Schedule section to "At a set time" and wait for the fields to appear. */
-  async function switchToScheduledMode() {
-    fireEvent.click(await screen.findByRole('radio', { name: 'At a set time' }))
+describe('BackupSettingsContent — set-time schedule with an on/off switch (agent-os-27xld)', () => {
+  const scheduleSwitch = () => screen.findByRole('switch', { name: 'Run scheduled backups' })
+
+  /** Turn scheduled backups on and wait for the time field to appear. */
+  async function switchOn() {
+    fireEvent.click(await scheduleSwitch())
     return screen.findByLabelText('Time of day')
   }
 
-  it('shows the interval field in interval mode and the time field in scheduled mode', async () => {
+  it('shows no schedule fields while off, the time and days once on, and never an interval', async () => {
     const wrapper = createWrapper()
     render(<BackupSettingsContent />, { wrapper })
 
-    // Interval mode is the default, so the interval input is the visible control.
-    expect(await screen.findByLabelText('Interval (minutes)')).toBeInTheDocument()
+    expect(await scheduleSwitch()).toHaveAttribute('aria-checked', 'false')
     expect(screen.queryByLabelText('Time of day')).not.toBeInTheDocument()
 
-    await switchToScheduledMode()
+    await switchOn()
 
-    expect(screen.queryByLabelText('Interval (minutes)')).not.toBeInTheDocument()
     expect(screen.getByRole('group', { name: 'Days' })).toBeInTheDocument()
+    expect(screen.queryByLabelText('Interval (minutes)')).not.toBeInTheDocument()
+    expect(screen.queryByRole('radio', { name: 'Every so often' })).not.toBeInTheDocument()
   })
 
   it('reports the server clock with the values a default install produces', async () => {
+    mockGetSettings.mockResolvedValue(makeSettings({ scheduleEnabled: true }))
     const wrapper = createWrapper()
     render(<BackupSettingsContent />, { wrapper })
 
@@ -995,11 +996,11 @@ describe('BackupSettingsContent — fixed-time schedule', () => {
     ).toBeInTheDocument()
   })
 
-  it('sends scheduleMode, scheduleTime and scheduleDays when saving in scheduled mode', async () => {
+  it('sends scheduleEnabled, scheduleTime and scheduleDays when switched on and edited', async () => {
     const wrapper = createWrapper()
     render(<BackupSettingsContent />, { wrapper })
 
-    const timeInput = await switchToScheduledMode()
+    const timeInput = await switchOn()
     fireEvent.change(timeInput, { target: { value: '02:30' } })
     // Drop Sunday (Go weekday 0); the component re-emits the rest ascending.
     fireEvent.click(screen.getByRole('button', { name: 'Sunday' }))
@@ -1009,7 +1010,7 @@ describe('BackupSettingsContent — fixed-time schedule', () => {
     await waitFor(() => {
       expect(mockUpdateSettings).toHaveBeenCalledWith(
         expect.objectContaining({
-          scheduleMode: 'scheduled',
+          scheduleEnabled: true,
           scheduleTime: '02:30',
           scheduleDays: [1, 2, 3, 4, 5, 6],
         }),
@@ -1017,38 +1018,34 @@ describe('BackupSettingsContent — fixed-time schedule', () => {
     })
   })
 
-  it('still sends scheduleIntervalMinutes when saving in interval mode', async () => {
+  it('sends only scheduleEnabled: false when switched off', async () => {
+    mockGetSettings.mockResolvedValue(makeSettings({ scheduleEnabled: true }))
     const wrapper = createWrapper()
     render(<BackupSettingsContent />, { wrapper })
 
-    fireEvent.change(await screen.findByLabelText('Interval (minutes)'), {
-      target: { value: '45' },
-    })
+    fireEvent.click(await scheduleSwitch())
+    expect(screen.queryByLabelText('Time of day')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /save backup settings/i }))
 
-    await waitFor(() => {
-      expect(mockUpdateSettings).toHaveBeenCalled()
-    })
-    const payload = mockUpdateSettings.mock.calls[0][0]
-    expect(payload).toHaveProperty('scheduleIntervalMinutes', 45)
-    // Mode was never touched, so it must not ride along.
-    expect(payload).not.toHaveProperty('scheduleMode')
+    await waitFor(() => expect(mockUpdateSettings).toHaveBeenCalledTimes(1))
+    expect(mockUpdateSettings.mock.calls[0][0]).toEqual({ scheduleEnabled: false })
   })
 
   it('omits an untouched scheduleDays but includes a genuinely changed one', async () => {
     const wrapper = createWrapper()
     render(<BackupSettingsContent />, { wrapper })
 
-    // Case that must be OMITTED: mode changes, the day set does not. scheduleDays
-    // is an array, so a reference compare would wrongly mark it dirty here.
-    await switchToScheduledMode()
+    // Case that must be OMITTED: the switch changes, the day set does not.
+    // scheduleDays is an array, so a reference compare would wrongly mark it
+    // dirty here.
+    await switchOn()
     fireEvent.click(screen.getByRole('button', { name: /save backup settings/i }))
 
     await waitFor(() => {
       expect(mockUpdateSettings).toHaveBeenCalledTimes(1)
     })
     const unchanged = mockUpdateSettings.mock.calls[0][0]
-    expect(unchanged).toHaveProperty('scheduleMode', 'scheduled')
+    expect(unchanged).toHaveProperty('scheduleEnabled', true)
     expect(unchanged).not.toHaveProperty('scheduleDays')
 
     // Case that must be INCLUDED, on the same instrument: toggle a day off.
@@ -1063,16 +1060,16 @@ describe('BackupSettingsContent — fixed-time schedule', () => {
   })
 
   it('keeps Save disabled when the schedule fields are only rendered, never edited', async () => {
+    mockGetSettings.mockResolvedValue(makeSettings({ scheduleEnabled: true }))
     const wrapper = createWrapper()
     render(<BackupSettingsContent />, { wrapper })
 
-    const saveButton = await screen.findByRole('button', { name: /save backup settings/i })
-    expect(screen.getByRole('radio', { name: 'Every so often' })).toBeInTheDocument()
-    expect(saveButton).toBeDisabled()
+    expect(await screen.findByLabelText('Time of day')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /save backup settings/i })).toBeDisabled()
   })
 
   it('refuses to empty the day set, so a scheduled backup always has a day to fire on', async () => {
-    mockGetSettings.mockResolvedValue(makeSettings({ scheduleMode: 'scheduled', scheduleDays: [3] }))
+    mockGetSettings.mockResolvedValue(makeSettings({ scheduleEnabled: true, scheduleDays: [3] }))
     const wrapper = createWrapper()
     render(<BackupSettingsContent />, { wrapper })
 
@@ -1219,26 +1216,11 @@ describe('BackupSettingsContent — a failed REFETCH must not discard the form',
   })
 })
 
-// agent-os-z91e.15. Clearing a numeric field used to become 0 at once. For the
-// schedule interval that is "scheduled backups off", for a keep-* field it is
-// "keep none at this level", and the next prune deletes the snapshots.
+// agent-os-z91e.15. Clearing a numeric field used to become 0 at once. For a
+// keep-* field that is "keep none at this level", and the next prune deletes
+// the snapshots.
 describe('BackupSettingsContent — a cleared numeric field blocks Save (agent-os-z91e.15)', () => {
   const saveButton = () => screen.getByRole('button', { name: /save backup settings/i })
-
-  it('schedule interval: Save is disabled and nothing is sent', async () => {
-    mockGetSettings.mockResolvedValue(makeSettings({ scheduleIntervalMinutes: 30 }))
-    render(<BackupSettingsContent />, { wrapper: createWrapper() })
-
-    const input = await screen.findByLabelText('Interval (minutes)')
-    fireEvent.change(input, { target: { value: '' } })
-
-    expect(saveButton()).toBeDisabled()
-    fireEvent.click(saveButton())
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    expect(mockUpdateSettings).not.toHaveBeenCalled()
-    expect(input).toHaveValue(null)
-    expect(screen.getByText('Enter a number')).toBeInTheDocument()
-  })
 
   it('a retention field: Save is disabled and nothing is sent', async () => {
     render(<BackupSettingsContent />, { wrapper: createWrapper() })
@@ -1267,16 +1249,15 @@ describe('BackupSettingsContent — a cleared numeric field blocks Save (agent-o
   })
 
   it('Discard restores the saved value and clears the message', async () => {
-    mockGetSettings.mockResolvedValue(makeSettings({ scheduleIntervalMinutes: 30 }))
     render(<BackupSettingsContent />, { wrapper: createWrapper() })
 
-    const input = await screen.findByLabelText('Interval (minutes)')
+    const input = await screen.findByLabelText('Keep weekly')
     fireEvent.change(input, { target: { value: '' } })
     expect(screen.getByText('Enter a number')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: 'Discard' }))
 
-    expect(screen.getByLabelText('Interval (minutes)')).toHaveValue(30)
+    expect(screen.getByLabelText('Keep weekly')).toHaveValue(4)
     expect(screen.queryByText('Enter a number')).not.toBeInTheDocument()
   })
 })

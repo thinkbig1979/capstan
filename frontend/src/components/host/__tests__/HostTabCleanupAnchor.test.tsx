@@ -19,14 +19,16 @@ vi.mock('@/lib/api', () => ({
       Promise.resolve({
         enabled: true,
         minAgeHours: 168,
-        intervalHours: 24,
+        time: '04:00',
+        days: [0, 1, 2, 3, 4, 5, 6],
+        serverTimezone: 'UTC',
+        serverTimeOffset: '+00:00',
         // Covers every category the Free-up dialog ticks by default, so the
         // dialog offers "Change timing" (a link to this panel).
         categories: { danglingImages: true, unusedImages: true, buildCache: true, containers: true, volumes: false, networks: false },
         alertThresholdBytes: 0,
         nextRunAt: new Date(Date.now() + 3_600_000).toISOString(),
         minAllowedAgeHours: 6,
-        minAllowedIntervalHours: 2,
       }),
     getCleanupHistory: () => Promise.resolve({ runs: [], limit: 20 }),
     previewCleanup: () => Promise.resolve({ items: [], totalBytes: 0 }),

@@ -2016,15 +2016,7 @@ type fakeScheduler struct {
 	mu        sync.Mutex
 	started   bool
 	stopped   bool
-	interval  time.Duration
 	scheduled *DailySchedule // set by StartScheduled; nil until then
-}
-
-func (f *fakeScheduler) Start(interval time.Duration) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.started = true
-	f.interval = interval
 }
 
 func (f *fakeScheduler) StartScheduled(sched DailySchedule) {
@@ -2064,45 +2056,6 @@ func TestSetScheduler_WiresScheduler(t *testing.T) {
 	sched.mu.Unlock()
 }
 
-func TestStartScheduler_StartsWhenIntervalSet(t *testing.T) {
-	t.Parallel()
-
-	db := newBackupTestDB(t)
-	require.NoError(t, db.SetSetting("backup_schedule_interval", "60"))
-
-	docker := &fakeDocker{}
-	runner := &fakeRunner{}
-	svc := buildSvc(t, db, docker, runner, runner)
-
-	sched := &fakeScheduler{}
-	svc.SetScheduler(sched)
-	svc.StartScheduler()
-
-	sched.mu.Lock()
-	assert.True(t, sched.started)
-	assert.Equal(t, 60*time.Minute, sched.interval)
-	sched.mu.Unlock()
-}
-
-func TestStartScheduler_DoesNotStartWhenIntervalZero(t *testing.T) {
-	t.Parallel()
-
-	db := newBackupTestDB(t)
-	// backup_schedule_interval not set = 0 = disabled.
-
-	docker := &fakeDocker{}
-	runner := &fakeRunner{}
-	svc := buildSvc(t, db, docker, runner, runner)
-
-	sched := &fakeScheduler{}
-	svc.SetScheduler(sched)
-	svc.StartScheduler()
-
-	sched.mu.Lock()
-	assert.False(t, sched.started, "scheduler must not start when interval is 0")
-	sched.mu.Unlock()
-}
-
 // ============================================================
 // NextRunAt
 // ============================================================
@@ -2111,88 +2064,13 @@ func TestNextRunAt_NilWhenSchedulerNotRunning(t *testing.T) {
 	t.Parallel()
 
 	db := newBackupTestDB(t)
-	require.NoError(t, db.SetSetting("backup_schedule_interval", "60"))
+	require.NoError(t, db.SetSetting("backup_schedule_enabled", "true"))
 	docker := &fakeDocker{}
 	runner := &fakeRunner{}
 	svc := buildSvc(t, db, docker, runner, runner)
 	// Do NOT call StartScheduler / SetScheduler — schedulerActive is false.
 
 	assert.Nil(t, svc.NextRunAt(), "NextRunAt must be nil when scheduler is not running")
-}
-
-func TestNextRunAt_NilWhenIntervalZero(t *testing.T) {
-	t.Parallel()
-
-	db := newBackupTestDB(t)
-	// backup_schedule_interval not set → 0 → disabled
-	docker := &fakeDocker{}
-	runner := &fakeRunner{}
-	svc := buildSvc(t, db, docker, runner, runner)
-
-	sched := &fakeScheduler{}
-	svc.SetScheduler(sched)
-	// Force schedulerActive=true without a real interval, to isolate the zero-interval branch.
-	svc.schedulerActive.Store(true)
-
-	assert.Nil(t, svc.NextRunAt(), "NextRunAt must be nil when interval is 0")
-}
-
-func TestNextRunAt_UsesLastRunFinishedAt(t *testing.T) {
-	t.Parallel()
-
-	db := newBackupTestDB(t)
-	require.NoError(t, db.SetSetting("backup_schedule_interval", "30"))
-
-	docker := &fakeDocker{}
-	runner := &fakeRunner{}
-	svc := buildSvc(t, db, docker, runner, runner)
-
-	sched := &fakeScheduler{}
-	svc.SetScheduler(sched)
-	svc.schedulerActive.Store(true)
-
-	// Seed a finished run 15 minutes ago.
-	finishedAt := time.Now().UTC().Add(-15 * time.Minute).Format(time.RFC3339)
-	run := &models.BackupRun{
-		ID:         "run-001",
-		Kind:       "backup",
-		Trigger:    "scheduled",
-		Status:     "success",
-		StartedAt:  time.Now().UTC().Add(-16 * time.Minute).Format(time.RFC3339),
-		FinishedAt: &finishedAt,
-	}
-	require.NoError(t, db.CreateBackupRun(run))
-
-	next := svc.NextRunAt()
-	require.NotNil(t, next)
-
-	// next should be ~15 minutes in the future (finishedAt + 30m - now ~= 15m).
-	diff := time.Until(*next)
-	assert.True(t, diff > 10*time.Minute && diff < 20*time.Minute,
-		"nextRunAt should be ~15 minutes from now, got %v", diff)
-}
-
-func TestNextRunAt_FallsBackToNowWhenNoRuns(t *testing.T) {
-	t.Parallel()
-
-	db := newBackupTestDB(t)
-	require.NoError(t, db.SetSetting("backup_schedule_interval", "60"))
-	docker := &fakeDocker{}
-	runner := &fakeRunner{}
-	svc := buildSvc(t, db, docker, runner, runner)
-
-	svc.schedulerActive.Store(true)
-
-	before := time.Now().UTC()
-	next := svc.NextRunAt()
-	after := time.Now().UTC()
-
-	require.NotNil(t, next, "NextRunAt must not be nil when scheduler is active")
-	// Should be now+60m (with a small window for test execution time).
-	assert.True(t, next.After(before.Add(59*time.Minute)),
-		"nextRunAt must be at least 59 minutes from now")
-	assert.True(t, next.Before(after.Add(61*time.Minute)),
-		"nextRunAt must be at most 61 minutes from now")
 }
 
 // ============================================================
@@ -2331,8 +2209,8 @@ func TestSchedulerRunning_ReflectsSchedulerState(t *testing.T) {
 	svc.StopScheduler()
 	assert.False(t, svc.SchedulerRunning())
 
-	// StartScheduler with a non-zero interval should set it to true.
-	require.NoError(t, db.SetSetting("backup_schedule_interval", "30"))
+	// StartScheduler with scheduled backups on should set it to true.
+	require.NoError(t, db.SetSetting("backup_schedule_enabled", "true"))
 	svc.StartScheduler()
 	assert.True(t, svc.SchedulerRunning())
 }

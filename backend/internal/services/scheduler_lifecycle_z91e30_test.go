@@ -21,42 +21,36 @@ func z91e30DailySchedule(t *testing.T) DailySchedule {
 
 // TestBackupScheduler_AfterCloseStaysStopped_z91e30: main.go closes the
 // scheduler before srv.Shutdown, so a settings save still being served can call
-// Start, StartScheduled or Restart afterwards. Each must leave it stopped. The
-// "armed before Close" and "Stop does not latch" halves are the controls: they
-// show the same calls DO arm the scheduler when it is not closed.
+// StartScheduled afterwards. It must leave it stopped. The "armed before Close"
+// and "Stop does not latch" halves are the controls: they show the same call
+// DOES arm the scheduler when it is not closed.
 func TestBackupScheduler_AfterCloseStaysStopped_z91e30(t *testing.T) {
 	svc := newTestBackupScheduler(t, &fakeBackupRunner{})
 	t.Cleanup(svc.Close)
 
-	svc.Start(time.Minute)
-	require.True(t, svc.IsRunning(), "control: Start must arm an open scheduler")
+	svc.StartScheduled(z91e30DailySchedule(t))
+	require.True(t, svc.IsRunning(), "control: StartScheduled must arm an open scheduler")
 	svc.Stop()
 	require.False(t, svc.IsRunning())
-	svc.Restart(time.Minute)
-	require.True(t, svc.IsRunning(), "control: Stop must not latch, Restart re-arms after it")
+	svc.StartScheduled(z91e30DailySchedule(t))
+	require.True(t, svc.IsRunning(), "control: Stop must not latch, StartScheduled re-arms after it")
 
 	svc.Close()
 	require.False(t, svc.IsRunning(), "Close must stop the scheduler")
 
-	svc.Start(time.Minute)
-	require.False(t, svc.IsRunning(), "Start after Close re-armed the interval ticker (agent-os-z91e.30)")
 	svc.StartScheduled(z91e30DailySchedule(t))
 	require.False(t, svc.IsRunning(), "StartScheduled after Close re-armed the timer (agent-os-z91e.30)")
-	svc.Restart(time.Minute)
-	require.False(t, svc.IsRunning(), "Restart after Close re-armed the scheduler (agent-os-z91e.30)")
 
 	svc.Close() // idempotent
 }
 
 // TestBackupScheduler_LifecycleCallsTakeTheLifecycleLock_z91e30 holds the
 // lifecycle lock and shows each entry point blocks on it, then completes once it
-// is released. That is what makes Restart's stop and start one transition: a
+// is released. That is what makes a re-arm's stop and start one transition: a
 // call that skipped the lock could land between its halves.
 func TestBackupScheduler_LifecycleCallsTakeTheLifecycleLock_z91e30(t *testing.T) {
 	ops := map[string]func(*BackupSchedulerService, DailySchedule){
-		"Start":          func(s *BackupSchedulerService, _ DailySchedule) { s.Start(time.Minute) },
 		"StartScheduled": func(s *BackupSchedulerService, d DailySchedule) { s.StartScheduled(d) },
-		"Restart":        func(s *BackupSchedulerService, _ DailySchedule) { s.Restart(time.Minute) },
 		"Stop":           func(s *BackupSchedulerService, _ DailySchedule) { s.Stop() },
 		"Close":          func(s *BackupSchedulerService, _ DailySchedule) { s.Close() },
 	}
@@ -73,11 +67,13 @@ func TestBackupScheduler_LifecycleCallsTakeTheLifecycleLock_z91e30(t *testing.T)
 func TestBackupScheduler_ConcurrentRestartAndCloseEndsStopped_z91e30(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		svc := newTestBackupScheduler(t, &fakeBackupRunner{})
+		sched := z91e30DailySchedule(t)
+		other := everyDayBackup(4, 0)
 		var wg sync.WaitGroup
 		start := make(chan struct{})
 		for _, op := range []func(){
-			func() { svc.Restart(time.Minute) },
-			func() { svc.Restart(2 * time.Minute) },
+			func() { svc.StartScheduled(sched) },
+			func() { svc.StartScheduled(other) },
 			svc.Close,
 		} {
 			wg.Add(1)
@@ -89,7 +85,7 @@ func TestBackupScheduler_ConcurrentRestartAndCloseEndsStopped_z91e30(t *testing.
 		}
 		close(start)
 		wg.Wait()
-		require.False(t, svc.IsRunning(), "iteration %d: Close is terminal, but a concurrent Restart left the scheduler running", i)
+		require.False(t, svc.IsRunning(), "iteration %d: Close is terminal, but a concurrent StartScheduled left the scheduler running", i)
 	}
 }
 
@@ -103,23 +99,23 @@ func TestDockerCleanupScheduler_AfterCloseStaysStopped_z91e30(t *testing.T) {
 	require.True(t, s.IsRunning(), "control: StartFromPolicy must arm an open scheduler with an enabled policy")
 	s.Stop()
 	require.False(t, s.IsRunning())
-	s.Start(time.Hour)
-	require.True(t, s.IsRunning(), "control: Stop must not latch, Start re-arms after it")
+	s.StartScheduled(z91e30DailySchedule(t))
+	require.True(t, s.IsRunning(), "control: Stop must not latch, StartScheduled re-arms after it")
 
 	s.Close()
 	require.False(t, s.IsRunning(), "Close must stop the scheduler")
 
 	s.StartFromPolicy() // a policy PUT served after shutdown began
-	require.False(t, s.IsRunning(), "StartFromPolicy after Close re-armed the ticker (agent-os-z91e.30)")
-	s.Start(time.Hour)
-	require.False(t, s.IsRunning(), "Start after Close re-armed the ticker (agent-os-z91e.30)")
+	require.False(t, s.IsRunning(), "StartFromPolicy after Close re-armed the timer (agent-os-z91e.30)")
+	s.StartScheduled(z91e30DailySchedule(t))
+	require.False(t, s.IsRunning(), "StartScheduled after Close re-armed the timer (agent-os-z91e.30)")
 
 	s.Close() // idempotent
 }
 
 func TestDockerCleanupScheduler_LifecycleCallsTakeTheLifecycleLock_z91e30(t *testing.T) {
 	ops := map[string]func(*DockerCleanupSchedulerService){
-		"Start":           func(s *DockerCleanupSchedulerService) { s.Start(time.Hour) },
+		"StartScheduled":  func(s *DockerCleanupSchedulerService) { s.StartScheduled(z91e30DailySchedule(t)) },
 		"StartFromPolicy": func(s *DockerCleanupSchedulerService) { s.StartFromPolicy() },
 		"Stop":            func(s *DockerCleanupSchedulerService) { s.Stop() },
 		"Close":           func(s *DockerCleanupSchedulerService) { s.Close() },
@@ -150,7 +146,7 @@ func TestDockerCleanupScheduler_ConcurrentPolicyStartAndCloseEndsStopped_z91e30(
 		}
 		close(start)
 		wg.Wait()
-		require.False(t, s.IsRunning(), "iteration %d: Close is terminal, but a concurrent StartFromPolicy left the ticker running", i)
+		require.False(t, s.IsRunning(), "iteration %d: Close is terminal, but a concurrent StartFromPolicy left the timer running", i)
 	}
 }
 

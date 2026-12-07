@@ -237,33 +237,36 @@ func TestDockerCleanupStartFromPolicyRefusesOnAnUnreadablePolicy(t *testing.T) {
 		"the same scheduler did not arm once settings answered again, so the refusal above was not about the fault")
 }
 
-// TestDockerCleanupSchedulerTickerFiresTheCycle proves the TICKER path reaches
-// runCycle. Every other test in this file calls runCycle directly, which is
-// deterministic but says nothing about whether anything ever calls it — the
-// silent-no-op failure mode D1 exists to avoid.
+// TestDockerCleanupSchedulerTimerFiresAtTheSetTime proves the TIMER path
+// reaches runCycle, and at the stored time. Every other test in this file
+// calls runCycle directly, which is deterministic but says nothing about
+// whether anything ever calls it — the silent-no-op failure mode D1 exists to
+// avoid.
 //
-// synctest, not a real sleep: the interval is an hour, and the arms below are
-// about virtual time.
-func TestDockerCleanupSchedulerTickerFiresTheCycle(t *testing.T) {
+// The stored time is 2h17m after the bubble's start: never on the hour, so it
+// cannot coincide with DefaultCleanupTime in any zone, and a scheduler that
+// ignored the stored time (or armed a day ahead) fires nothing by then.
+func TestDockerCleanupSchedulerTimerFiresAtTheSetTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		target := time.Now().Add(2*time.Hour + 17*time.Minute).Truncate(time.Minute)
 		db := fn7x3MemoryDB(t)
 		require.NoError(t, db.SetSetting(SettingDockerCleanupEnabled, "true"))
-		require.NoError(t, db.SetSetting(SettingDockerCleanupIntervalHours, "1"))
+		require.NoError(t, db.SetSetting(SettingDockerCleanupTime, target.Format("15:04")))
 		runner := &fn7x3FakeCleanupRunner{}
 		s, _ := fn7x3Scheduler(t, db, runner)
 
 		s.StartFromPolicy()
 		require.True(t, s.IsRunning())
 
-		// Before the first interval elapses nothing has fired, which is the arm
-		// that would go red if Start armed a ticker that fired immediately.
-		time.Sleep(30 * time.Minute)
+		// A minute before the set time nothing has fired, which is the arm
+		// that would go red if the timer fired at arm time.
+		time.Sleep(time.Until(target) - time.Minute)
 		synctest.Wait()
-		require.Empty(t, runner.recorded(), "the tick fired before its interval elapsed")
+		require.Empty(t, runner.recorded(), "cleanup ran before its set time")
 
-		time.Sleep(45 * time.Minute)
+		time.Sleep(2 * time.Minute)
 		synctest.Wait()
-		require.Len(t, runner.recorded(), 1, "the ticker never reached runCycle, so the scheduler is a silent no-op")
+		require.Len(t, runner.recorded(), 1, "the timer never reached runCycle at the set time, so the scheduler is a silent no-op")
 
 		s.Stop()
 		require.False(t, s.IsRunning())
@@ -271,20 +274,20 @@ func TestDockerCleanupSchedulerTickerFiresTheCycle(t *testing.T) {
 }
 
 // TestDockerCleanupSchedulerLifecycle mirrors the backup scheduler's lifecycle
-// arms: Start/Stop/Restart leave IsRunning honest and Stop is idempotent.
+// arms: StartScheduled/Stop leave IsRunning honest and Stop is idempotent.
 func TestDockerCleanupSchedulerLifecycle(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		db := fn7x3MemoryDB(t)
 		s, _ := fn7x3Scheduler(t, db, &fn7x3FakeCleanupRunner{})
 
-		s.Start(time.Hour)
+		s.StartScheduled(defaultCleanupSchedule)
 		require.True(t, s.IsRunning())
 		s.Stop()
 		require.False(t, s.IsRunning())
 		s.Stop() // idempotent: a double Stop must not panic on a closed channel
 		require.False(t, s.IsRunning())
 
-		s.Start(time.Hour)
+		s.StartScheduled(defaultCleanupSchedule)
 		require.True(t, s.IsRunning())
 		s.Stop()
 		require.False(t, s.IsRunning())
@@ -313,16 +316,6 @@ func TestDockerCleanupTickLogsAFailedRun(t *testing.T) {
 	require.Contains(t, okBuf.String(), "Scheduled Docker cleanup completed")
 }
 
-// TestClampCleanupIntervalHours pins the ticker floor. time.NewTicker PANICS on a
-// non-positive duration and the stored interval is operator-supplied, so the
-// boundary is asserted rather than assumed.
-func TestClampCleanupIntervalHours(t *testing.T) {
-	require.Equal(t, MinCleanupIntervalHours, clampCleanupIntervalHours(0))
-	require.Equal(t, MinCleanupIntervalHours, clampCleanupIntervalHours(-24))
-	require.Equal(t, MinCleanupIntervalHours, clampCleanupIntervalHours(MinCleanupIntervalHours))
-	require.Equal(t, 24, clampCleanupIntervalHours(24), "a legal interval must pass through unchanged")
-}
-
 // TestResolveDockerCleanupPolicyDefaults: absent rows give the documented
 // defaults, and an unparseable stored value is a malformed setting rather than a
 // fault — it falls back, it does not refuse. That split is resolveIntSetting's,
@@ -334,7 +327,8 @@ func TestResolveDockerCleanupPolicyDefaults(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, p.Enabled, "cleanup must be DISABLED by default (FR7)")
 	require.Equal(t, DefaultCleanupMinAgeHours, p.MinAgeHours)
-	require.Equal(t, DefaultCleanupIntervalHours, p.IntervalHours)
+	require.Equal(t, "04:00", p.Time, "a new install cleans up at 04:00 (agent-os-27xld)")
+	require.Equal(t, "0,1,2,3,4,5,6", p.Days, "a new install cleans up every day (agent-os-27xld)")
 
 	require.NoError(t, db.SetSetting(SettingDockerCleanupMinAgeHours, "not-a-number"))
 	p, err = ResolveDockerCleanupPolicy(db)
@@ -690,37 +684,80 @@ func TestResolveDockerCleanupPolicyCategories(t *testing.T) {
 	}
 }
 
-// TestDockerCleanupNextRunAt: zero when not armed, and the next multiple of the
-// interval after the arm time otherwise.
+// TestResolveDockerCleanupPolicyUpgradedInstall: an install that had the
+// retired interval keeps its on/off state and runs at 04:00 every day, with no
+// migration row: Edwin's decision for existing setups (agent-os-27xld). The
+// stored time and days, once set, are what the policy carries.
+func TestResolveDockerCleanupPolicyUpgradedInstall(t *testing.T) {
+	db := fn7x3MemoryDB(t)
+	require.NoError(t, db.SetSetting(SettingDockerCleanupEnabled, "true"))
+	require.NoError(t, db.SetSetting("docker_cleanup_interval_hours", "6"))
+
+	p, err := ResolveDockerCleanupPolicy(db)
+	require.NoError(t, err)
+	require.True(t, p.Enabled, "the upgrade must not turn cleanup off")
+	sched, err := p.Schedule()
+	require.NoError(t, err)
+	require.Equal(t, DailySchedule{Hour: 4, Minute: 0, Days: []time.Weekday{0, 1, 2, 3, 4, 5, 6}}, sched)
+
+	require.NoError(t, db.SetSettings([]database.SettingValue{
+		{Key: SettingDockerCleanupTime, Value: "23:15"},
+		{Key: SettingDockerCleanupDays, Value: "2,4"},
+	}))
+	p, err = ResolveDockerCleanupPolicy(db)
+	require.NoError(t, err)
+	sched, err = p.Schedule()
+	require.NoError(t, err)
+	require.Equal(t, DailySchedule{Hour: 23, Minute: 15, Days: []time.Weekday{time.Tuesday, time.Thursday}}, sched,
+		"the stored time and days must be what cleanup runs on")
+}
+
+// TestDockerCleanupNextRunAt: zero when not armed, and the armed schedule's
+// next instant otherwise.
 func TestDockerCleanupNextRunAt(t *testing.T) {
-	armedAt := time.Date(2026, 10, 14, 9, 0, 0, 0, time.UTC)
+	at := time.Date(2026, 10, 14, 9, 0, 0, 0, time.Local)
 
 	t.Run("disabled is zero", func(t *testing.T) {
 		s, _ := fn7x3Scheduler(t, fn7x3MemoryDB(t), &fn7x3FakeCleanupRunner{})
-		s.now = func() time.Time { return armedAt }
+		s.now = func() time.Time { return at }
 		s.StartFromPolicy()
 		t.Cleanup(s.Stop)
 		assert.True(t, s.NextRunAt().IsZero(), "a disabled policy arms nothing, so there is no next run")
 	})
 
-	t.Run("enabled counts from the arm time", func(t *testing.T) {
+	t.Run("enabled is the next set time", func(t *testing.T) {
 		db := fn7x3MemoryDB(t)
 		require.NoError(t, db.SetSetting(SettingDockerCleanupEnabled, "true"))
+		require.NoError(t, db.SetSetting(SettingDockerCleanupDays, "3,5")) // Wednesday, Friday
 		s, _ := fn7x3Scheduler(t, db, &fn7x3FakeCleanupRunner{})
-		clock := armedAt
+		clock := at // Wednesday 09:00
 		s.now = func() time.Time { return clock }
-		s.StartFromPolicy() // interval 24h by default
+		s.StartFromPolicy() // 04:00 by default
 		t.Cleanup(s.Stop)
 
-		clock = armedAt.Add(time.Minute)
-		assert.Equal(t, armedAt.Add(24*time.Hour), s.NextRunAt(), "before the first tick")
-		clock = armedAt.Add(24*time.Hour + time.Minute)
-		assert.Equal(t, armedAt.Add(48*time.Hour), s.NextRunAt(), "just after the first tick")
-		clock = armedAt
-		assert.Equal(t, armedAt.Add(24*time.Hour), s.NextRunAt(), "at the arm instant the first tick is a full interval away")
+		assert.Equal(t, time.Date(2026, 10, 16, 4, 0, 0, 0, time.Local), s.NextRunAt(),
+			"after Wednesday's 04:00 the next run is Friday's")
+		clock = time.Date(2026, 10, 14, 3, 59, 0, 0, time.Local)
+		assert.Equal(t, time.Date(2026, 10, 14, 4, 0, 0, 0, time.Local), s.NextRunAt(),
+			"before Wednesday's 04:00 it is today's")
 
 		s.Stop()
-		assert.True(t, s.NextRunAt().IsZero(), "a stopped ticker has no next run")
+		assert.True(t, s.NextRunAt().IsZero(), "a stopped timer has no next run")
+	})
+
+	t.Run("an unparseable stored time runs at the default and says so", func(t *testing.T) {
+		db := fn7x3MemoryDB(t)
+		require.NoError(t, db.SetSetting(SettingDockerCleanupEnabled, "true"))
+		require.NoError(t, db.SetSetting(SettingDockerCleanupTime, "25:99"))
+		s, buf := fn7x3Scheduler(t, db, &fn7x3FakeCleanupRunner{})
+		s.now = func() time.Time { return at }
+		s.StartFromPolicy()
+		t.Cleanup(s.Stop)
+
+		require.True(t, s.IsRunning(), "a bad stored time must not silence cleanup")
+		assert.Equal(t, time.Date(2026, 10, 15, 4, 0, 0, 0, time.Local), s.NextRunAt())
+		assert.Contains(t, buf.String(), "Invalid stored Docker cleanup schedule")
+		assert.Contains(t, buf.String(), "level=ERROR")
 	})
 }
 

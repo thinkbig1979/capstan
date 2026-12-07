@@ -43,9 +43,11 @@ vi.mock('sonner', () => ({
 const POLICY = {
   enabled: false,
   minAgeHours: 168,
-  intervalHours: 24,
+  time: '04:00',
+  days: [0, 1, 2, 3, 4, 5, 6],
+  serverTimezone: 'UTC',
+  serverTimeOffset: '+00:00',
   minAllowedAgeHours: 1,
-  minAllowedIntervalHours: 1,
 }
 // 72, deliberately NOT the policy's 168. The readout must name the floor the
 // PREVIEW was computed at; with both fixtures on the same number, an

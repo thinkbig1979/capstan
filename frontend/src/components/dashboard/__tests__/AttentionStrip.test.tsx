@@ -31,7 +31,10 @@ const NOW = new Date('2026-11-13T10:00:00Z').getTime()
 
 const policy = (alertThresholdBytes: number) => ({
   enabled: false,
-  intervalHours: 24,
+  time: '04:00',
+  days: [0, 1, 2, 3, 4, 5, 6],
+  serverTimezone: 'UTC',
+  serverTimeOffset: '+00:00',
   minAgeHours: 168,
   alertThresholdBytes,
   categories: {},

@@ -332,6 +332,28 @@ space those forgotten snapshots used.
 - **Without auto-prune the disk space stays used.** The data of forgotten snapshots is
   only deleted when a prune runs.
 
+### Backup schedule
+
+**Run scheduled backups** backs up every stack that has backups turned on, at one time
+of day on the days you pick. It is off on a new install; once on, the default is 02:00
+every day.
+
+**Common tasks**
+
+- **Turn scheduled backups on or off:** use the switch, then Save.
+- **Change when they run:** set **Time of day** and the **Days**, then Save.
+
+**Gotchas**
+
+- **Times are the server's clock.** The zone shown under the fields is the server's
+  `TZ`, not your browser's.
+- **One run per chosen day.** There is no "every N minutes" option.
+- **A missed time is not caught up.** If Capstan is down at the set time, the next
+  run is the next chosen day.
+- **Upgrading from "every N minutes":** an install that backed up every N minutes now
+  backs up at 02:00 every day, and one with an interval of 0 stays off. A set-time
+  schedule carries over unchanged.
+
 ### Weekly repository check
 
 The **Check the repository weekly** switch. After a scheduled backup, once a week,

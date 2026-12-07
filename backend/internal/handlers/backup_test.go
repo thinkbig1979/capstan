@@ -43,17 +43,18 @@ import (
 //
 // Deliberately a literal rather than a reference to the database package's own
 // count: a test that derives the expected value from the thing it is checking
-// cannot fail. Adding migration 25 is meant to fail this test and make someone
+// cannot fail. Adding a migration is meant to fail this test and make someone
 // look at the template — that friction is the feature. It did exactly that for
 // migration 15 (agent-os-lmbn), migration 16 (agent-os-j1jw), migration 17
 // (agent-os-fn7x), migration 18 (agent-os-zt0h), migration 19
 // (agent-os-4i7r), migration 20 (agent-os-n4ca.7), migration 21
 // (agent-os-z91e.32), migration 22 (agent-os-z91e.46), migration 23
-// (agent-os-6exk), migration 24 (agent-os-8hdg) and migration 25
-// (agent-os-k81p.1): the template is rebuilt
+// (agent-os-6exk), migration 24 (agent-os-8hdg), migration 25
+// (agent-os-k81p.1), migration 26 (agent-os-95dk, agent-os-fmeu) and
+// migration 27 (agent-os-27xld): the template is rebuilt
 // from the database package's own migration list, so it picked each up
 // automatically and only this literal needed moving.
-const wantSchemaMigrations = 26
+const wantSchemaMigrations = 27
 
 // backupSchemaTemplate returns the bytes of a fully migrated, empty Capstan
 // database, built exactly once per test binary.
@@ -365,7 +366,7 @@ func TestGetSettings_ShapeContainsExpectedFields(t *testing.T) {
 	expectedKeys := []string{
 		"repository", "repositorySource", "hasPassword", "passwordSource",
 		"keepDaily", "keepWeekly", "keepMonthly", "keepYearly",
-		"autoPrune", "scheduleIntervalMinutes", "syncAfterBackup",
+		"autoPrune", "scheduleEnabled", "syncAfterBackup",
 		"rcloneRemote", "rclonePath", "rcloneTransfers", "hostname",
 		"resticAvailable", "rcloneAvailable", "repoState", "repoStateMessage",
 	}
@@ -665,9 +666,8 @@ func TestUpdateSettings_ScheduleChangeTriggersStopStart(t *testing.T) {
 	sched := &handlerFakeScheduler{}
 	svc.SetScheduler(sched)
 
-	interval := 60
 	req := jsonReq(t, http.MethodPut, "/api/settings/backup", map[string]interface{}{
-		"scheduleIntervalMinutes": interval,
+		"scheduleEnabled": true,
 	})
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
@@ -675,11 +675,14 @@ func TestUpdateSettings_ScheduleChangeTriggersStopStart(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 
 	// Stop must have been called.
-	assert.True(t, sched.stopped, "StopScheduler must be called when interval changes")
-	assert.True(t, sched.started, "StartScheduler must be called when new interval > 0")
+	assert.True(t, sched.stopped, "StopScheduler must be called when the switch changes")
+	assert.True(t, sched.started, "StartScheduler must arm when scheduled backups are switched on")
+	stored, err := db.GetSetting("backup_schedule_enabled")
+	require.NoError(t, err)
+	assert.Equal(t, "true", stored)
 }
 
-func TestUpdateSettings_ScheduleZeroOnlyStops(t *testing.T) {
+func TestUpdateSettings_ScheduleOffOnlyStops(t *testing.T) {
 	t.Parallel()
 
 	db := newBackupHandlerDB(t)
@@ -695,9 +698,8 @@ func TestUpdateSettings_ScheduleZeroOnlyStops(t *testing.T) {
 	sched := &handlerFakeScheduler{}
 	svc.SetScheduler(sched)
 
-	interval := 0
 	req := jsonReq(t, http.MethodPut, "/api/settings/backup", map[string]interface{}{
-		"scheduleIntervalMinutes": interval,
+		"scheduleEnabled": false,
 	})
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
@@ -705,21 +707,16 @@ func TestUpdateSettings_ScheduleZeroOnlyStops(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 
 	assert.True(t, sched.stopped, "StopScheduler must be called")
-	assert.False(t, sched.started, "StartScheduler must NOT be called when interval is 0")
+	assert.False(t, sched.started, "StartScheduler must NOT arm when scheduled backups are switched off")
 }
 
 // handlerFakeScheduler is a BackupScheduler stub for handler tests.
 type handlerFakeScheduler struct {
 	started bool
 	stopped bool
-	// scheduled records the DailySchedule StartScheduled was called with, so a
-	// test can tell "started in interval mode" from "started in scheduled
-	// mode". nil means StartScheduled was never called.
+	// scheduled records the DailySchedule StartScheduled was called with. nil
+	// means StartScheduled was never called.
 	scheduled *services.DailySchedule
-}
-
-func (s *handlerFakeScheduler) Start(_ time.Duration) {
-	s.started = true
 }
 
 func (s *handlerFakeScheduler) StartScheduled(sched services.DailySchedule) {
@@ -2267,7 +2264,7 @@ func TestGetSettings_ScheduleDefaults(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 
 	body := decodeBody(t, w)
-	assert.Equal(t, "interval", body["scheduleMode"], "default mode must preserve today's behaviour")
+	assert.Equal(t, false, body["scheduleEnabled"], "a fresh install has scheduled backups off, as it did before")
 	assert.Equal(t, "02:00", body["scheduleTime"])
 
 	days, ok := body["scheduleDays"].([]interface{})
@@ -2302,7 +2299,7 @@ func TestGetSettings_ScheduleDaysNeverNull(t *testing.T) {
 		"scheduleDays must serialise as an empty array, never null")
 }
 
-// TestUpdateSettings_ScheduleFieldsRoundTrip PUTs the three new fields through
+// TestUpdateSettings_ScheduleFieldsRoundTrip PUTs the three schedule fields through
 // the real handler and GETs them back. gin silently accepts unknown JSON
 // fields, so a struct-tag typo would otherwise ship green with the value
 // simply never arriving.
@@ -2317,8 +2314,8 @@ func TestUpdateSettings_ScheduleFieldsRoundTrip(t *testing.T) {
 	svc.SetScheduler(&handlerFakeScheduler{})
 
 	req := jsonReq(t, http.MethodPut, "/api/settings/backup", map[string]interface{}{
-		"scheduleMode": "scheduled",
-		"scheduleTime": "23:15",
+		"scheduleEnabled": true,
+		"scheduleTime":    "23:15",
 		// Deliberately unsorted and duplicated: the stored form is normalised.
 		"scheduleDays": []int{5, 1, 1},
 	})
@@ -2328,7 +2325,7 @@ func TestUpdateSettings_ScheduleFieldsRoundTrip(t *testing.T) {
 
 	// The PUT response is getSettings, so it already carries the new values.
 	body := decodeBody(t, w)
-	assert.Equal(t, "scheduled", body["scheduleMode"])
+	assert.Equal(t, true, body["scheduleEnabled"])
 	assert.Equal(t, "23:15", body["scheduleTime"])
 	assert.Equal(t, []interface{}{float64(1), float64(5)}, body["scheduleDays"])
 
@@ -2339,7 +2336,7 @@ func TestUpdateSettings_ScheduleFieldsRoundTrip(t *testing.T) {
 	require.Equal(t, http.StatusOK, getW.Code)
 
 	getBody := decodeBody(t, getW)
-	assert.Equal(t, "scheduled", getBody["scheduleMode"])
+	assert.Equal(t, true, getBody["scheduleEnabled"])
 	assert.Equal(t, "23:15", getBody["scheduleTime"])
 	assert.Equal(t, []interface{}{float64(1), float64(5)}, getBody["scheduleDays"])
 
@@ -2354,7 +2351,7 @@ func TestUpdateSettings_AbsentScheduleFieldsAreUnchanged(t *testing.T) {
 	t.Parallel()
 
 	db := newBackupHandlerDB(t)
-	require.NoError(t, db.SetSetting("backup_schedule_mode", "scheduled"))
+	require.NoError(t, db.SetSetting("backup_schedule_enabled", "true"))
 	require.NoError(t, db.SetSetting("backup_schedule_time", "04:05"))
 	require.NoError(t, db.SetSetting("backup_schedule_days", "2,4"))
 
@@ -2372,7 +2369,7 @@ func TestUpdateSettings_AbsentScheduleFieldsAreUnchanged(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 
 	body := decodeBody(t, w)
-	assert.Equal(t, "scheduled", body["scheduleMode"])
+	assert.Equal(t, true, body["scheduleEnabled"])
 	assert.Equal(t, "04:05", body["scheduleTime"])
 	assert.Equal(t, []interface{}{float64(2), float64(4)}, body["scheduleDays"])
 }
@@ -2387,8 +2384,12 @@ func TestUpdateSettings_InvalidScheduleValuesReturn400(t *testing.T) {
 		name string
 		body map[string]interface{}
 	}{
-		{"unknown mode", map[string]interface{}{"scheduleMode": "hourly"}},
-		{"empty mode", map[string]interface{}{"scheduleMode": ""}},
+		// The retired interval scheduler's fields are refused, not ignored
+		// (agent-os-27xld): a script still setting them must not get a 200.
+		{"retired interval", map[string]interface{}{"scheduleIntervalMinutes": 60}},
+		{"retired interval zero", map[string]interface{}{"scheduleIntervalMinutes": 0}},
+		{"retired mode", map[string]interface{}{"scheduleMode": "scheduled"}},
+		{"retired field beside a valid one", map[string]interface{}{"scheduleEnabled": true, "scheduleMode": "interval"}},
 		{"time out of range", map[string]interface{}{"scheduleTime": "25:00"}},
 		{"time minute out of range", map[string]interface{}{"scheduleTime": "02:60"}},
 		{"time not zero padded", map[string]interface{}{"scheduleTime": "2:00"}},
@@ -2422,7 +2423,7 @@ func TestUpdateSettings_InvalidScheduleValuesReturn400(t *testing.T) {
 
 			// Validation happens before any write, so nothing may be persisted
 			// and the running scheduler must not be disturbed.
-			for _, key := range []string{"backup_schedule_mode", "backup_schedule_time", "backup_schedule_days"} {
+			for _, key := range []string{"backup_schedule_enabled", "backup_schedule_interval", "backup_schedule_mode", "backup_schedule_time", "backup_schedule_days"} {
 				stored, err := db.GetSetting(key)
 				assert.Empty(t, stored, "%s must not be written by a rejected request (err=%v)", key, err)
 			}
@@ -2431,14 +2432,13 @@ func TestUpdateSettings_InvalidScheduleValuesReturn400(t *testing.T) {
 	}
 }
 
-// TestUpdateSettings_ModeChangeRestartsScheduler covers finding C: the restart
-// used to be gated on the interval field alone, so switching to scheduled mode
-// left the old ticker running until the next process restart.
-func TestUpdateSettings_ModeChangeRestartsScheduler(t *testing.T) {
+// TestUpdateSettings_SwitchOnRestartsScheduler covers finding C: turning
+// scheduled backups on must re-arm the scheduler from the stored time, not
+// wait for the next process restart.
+func TestUpdateSettings_SwitchOnRestartsScheduler(t *testing.T) {
 	t.Parallel()
 
 	db := newBackupHandlerDB(t)
-	// No interval row at all: scheduled mode must not need one.
 	require.NoError(t, db.SetSetting("backup_schedule_time", "01:30"))
 
 	svc := buildBackupSvc(t, db, true, false)
@@ -2450,14 +2450,14 @@ func TestUpdateSettings_ModeChangeRestartsScheduler(t *testing.T) {
 	svc.SetScheduler(sched)
 
 	req := jsonReq(t, http.MethodPut, "/api/settings/backup", map[string]interface{}{
-		"scheduleMode": "scheduled",
+		"scheduleEnabled": true,
 	})
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code)
 
-	assert.True(t, sched.stopped, "a mode change must stop the running scheduler")
-	require.NotNil(t, sched.scheduled, "a mode change to scheduled must re-arm on the scheduled path")
+	assert.True(t, sched.stopped, "switching on must stop the running scheduler first")
+	require.NotNil(t, sched.scheduled, "switching on must arm the stored schedule")
 	assert.Equal(t, 1, sched.scheduled.Hour)
 	assert.Equal(t, 30, sched.scheduled.Minute)
 }
@@ -2480,7 +2480,7 @@ func TestUpdateSettings_TimeAndDaysChangesRestartScheduler(t *testing.T) {
 			t.Parallel()
 
 			db := newBackupHandlerDB(t)
-			require.NoError(t, db.SetSetting("backup_schedule_mode", "scheduled"))
+			require.NoError(t, db.SetSetting("backup_schedule_enabled", "true"))
 
 			svc := buildBackupSvc(t, db, true, false)
 			h := NewBackupHandler(svc, db, slog.Default())
@@ -2530,15 +2530,11 @@ func TestUpdateSettings_NonScheduleChangeDoesNotRestartScheduler(t *testing.T) {
 }
 
 // TestUpdateSettings_SavingDoesNotKillRunningScheduledScheduler pins the
-// SEQUENCE rather than an end state. The bug this task removes was a RUNNING
-// scheduled-mode scheduler being stopped and then not restarted, so the test
-// has to start one first: an assertion made from a never-started state cannot
-// see that class of failure at all, and would pass against a build that never
-// starts the scheduler under any circumstances.
-//
-// Interval 0 throughout, because that is the configuration an operator lands
-// in after switching to a fixed time, and the one every interval-shaped guard
-// gets wrong.
+// SEQUENCE rather than an end state. The bug this guards against is a RUNNING
+// scheduler being stopped and then not restarted, so the test has to start
+// one first: an assertion made from a never-started state cannot see that
+// class of failure at all, and would pass against a build that never starts
+// the scheduler under any circumstances.
 func TestUpdateSettings_SavingDoesNotKillRunningScheduledScheduler(t *testing.T) {
 	t.Parallel()
 
@@ -2558,9 +2554,8 @@ func TestUpdateSettings_SavingDoesNotKillRunningScheduledScheduler(t *testing.T)
 			t.Parallel()
 
 			db := newBackupHandlerDB(t)
-			require.NoError(t, db.SetSetting("backup_schedule_mode", "scheduled"))
+			require.NoError(t, db.SetSetting("backup_schedule_enabled", "true"))
 			require.NoError(t, db.SetSetting("backup_schedule_time", "02:00"))
-			// backup_schedule_interval deliberately never set → resolves to 0.
 
 			svc := buildBackupSvc(t, db, true, false)
 			h := NewBackupHandler(svc, db, slog.Default())
@@ -2583,8 +2578,8 @@ func TestUpdateSettings_SavingDoesNotKillRunningScheduledScheduler(t *testing.T)
 			require.Equal(t, http.StatusOK, w.Code, "body: %s", w.Body.String())
 
 			assert.True(t, svc.SchedulerRunning(),
-				"saving %s must leave the scheduled-mode scheduler running; a zero interval is not 'disabled' in this mode", tc.name)
-			assert.NotNil(t, sched.scheduled, "it must still be on the scheduled path")
+				"saving %s must leave the scheduler running", tc.name)
+			assert.NotNil(t, sched.scheduled, "it must still be armed")
 
 			// And the status endpoint must agree, since that is what the
 			// operator actually sees.

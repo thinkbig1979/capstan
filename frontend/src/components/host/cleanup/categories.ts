@@ -1,4 +1,5 @@
 import type { DockerCleanupCategories, DockerCleanupPolicy, DockerCleanupRun } from '@/types'
+import { formatSchedule } from '@/lib/format'
 
 export type CleanupCategory = keyof DockerCleanupCategories
 
@@ -41,7 +42,7 @@ export function policySentences(policy: DockerCleanupPolicy): { removes: string;
     // An empty list would read "removes  older than"; say what actually happens.
     removes: on.length === 0
       ? 'No category is switched on, so a run removes nothing.'
-      : `Every ${policy.intervalHours} h removes ${joinNames(on)} older than ${policy.minAgeHours} h.`,
+      : `Runs ${formatSchedule(policy.time, policy.days)} and removes ${joinNames(on)} older than ${policy.minAgeHours} h.`,
     never: off.length > 0 ? `Never removed automatically: ${off.join(', ')}.` : null,
   }
 }

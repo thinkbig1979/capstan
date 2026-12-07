@@ -164,14 +164,12 @@ type dockerStopper interface {
 	Status(stack models.Stack) (string, []models.Container, error)
 }
 
-// BackupScheduler is the interface for the scheduler that will be wired in the
-// next task. BackupService holds a pointer slot so main.go can call
-// svc.SetScheduler(sched) after construction.
+// BackupScheduler is the interface for the scheduler. BackupService holds a
+// pointer slot so main.go can call svc.SetScheduler(sched) after construction.
 //
-// The two Start variants correspond to the two ScheduleModes: Start for
-// interval mode, StartScheduled for a fixed wall-clock time on chosen days.
+// There is one way to run: at a time of day on chosen weekdays. The interval
+// ticker was removed (agent-os-27xld).
 type BackupScheduler interface {
-	Start(interval time.Duration)
 	StartScheduled(sched DailySchedule)
 	Stop()
 }
@@ -209,11 +207,6 @@ type BackupService struct {
 	// started. It reflects StartScheduler/StopScheduler rather than the busy flag
 	// so status endpoints can report the scheduler state accurately.
 	schedulerActive atomic.Bool
-
-	// nextRunAtFault holds the fault kind NextRunAt saw on its most recent call,
-	// so a fault that persists across every status poll is logged once per
-	// episode rather than once per poll. See noteNextRunAtFault.
-	nextRunAtFault atomic.Int32
 
 	// resticBin / rcloneBin cache the resolved binary paths at construction
 	// time for fast availability checks. Empty = binary absent.
@@ -381,24 +374,18 @@ func (s *BackupService) ForceSetBusy(busy bool) {
 	}
 }
 
-// StartScheduler starts the scheduler if it has been set and the resolved
-// configuration asks for one. It is called from main.go after wiring.
-//
-// In interval mode a zero interval means "disabled" and nothing is started.
-// In scheduled mode the interval is irrelevant — an operator who switches to a
-// fixed time will plausibly zero it — so the interval guard must not be
-// consulted, or scheduled mode would silently never run.
+// StartScheduler starts the scheduler if it has been set and scheduled backups
+// are on. It is called from main.go after wiring, and by the settings handler
+// after a save.
 func (s *BackupService) StartScheduler() {
 	if s.sched == nil {
 		return
 	}
-	// Signature stays func(): cmd/server/main.go:600 and the updateSettings
-	// handler (handlers/backup.go:539 at this commit — this diff itself shifted
-	// it from :527, so treat the number as a hint and the caller name as the
-	// identifier) both call this for effect.
+	// Signature stays func(): cmd/server/main.go and the updateSettings
+	// handler both call this for effect.
 	// The refusal is carried by NOT scheduling and by the one
 	// ERROR line resolveOrRefuse writes — never by silence, which the comment
-	// on the fallback below calls the worst available outcome. Scheduling from
+	// on effectiveSchedule calls the worst available outcome. Scheduling from
 	// a defaulted config is worse still: it would fire real backups into a
 	// repository the operator never configured.
 	bc, err := s.resolveOrRefuse("start scheduler")
@@ -406,29 +393,54 @@ func (s *BackupService) StartScheduler() {
 		s.recordSchedulerNotStarted(err)
 		return
 	}
-
-	if bc.ScheduleMode == ScheduleModeScheduled {
-		sched, err := ParseDailySchedule(bc.ScheduleTime, bc.ScheduleDays)
-		if err != nil {
-			// Fall back to interval mode rather than to silence: a backup
-			// feature that quietly stops backing up is the worst available
-			// outcome. The handler rejects bad values with 400, so reaching
-			// here means the stored rows were written some other way.
-			s.logger.Error("Invalid stored backup schedule; falling back to interval mode",
-				"schedule_time", bc.ScheduleTime,
-				"schedule_days", bc.ScheduleDays,
-				"error", err,
-			)
-			s.startIntervalScheduler(bc)
-			return
-		}
-		s.sched.StartScheduled(sched)
-		s.schedulerActive.Store(true)
+	if !bc.ScheduleEnabled {
 		return
 	}
 
-	s.startIntervalScheduler(bc)
+	sched, parseErr := effectiveSchedule(bc)
+	if parseErr != nil { // arm-refusal-ok: not a refusal, the default schedule is armed below; see effectiveSchedule
+		s.logger.Error("Invalid stored backup schedule; backing up at the default time instead",
+			"schedule_time", bc.ScheduleTime,
+			"schedule_days", bc.ScheduleDays,
+			"default_time", DefaultScheduleTime,
+			"default_days", DefaultScheduleDays,
+			"error", parseErr,
+		)
+	}
+	s.sched.StartScheduled(sched)
+	s.schedulerActive.Store(true)
 }
+
+// effectiveSchedule is the schedule scheduled backups run on: the stored time
+// and days, or, when those do not parse, DefaultScheduleTime on
+// DefaultScheduleDays. err is the parse error that forced the default, nil
+// when the stored schedule is used.
+//
+// It falls back rather than refusing: a backup feature that quietly stops
+// backing up is the worst available outcome. The handler rejects bad values
+// with 400, so reaching the fallback means the stored rows or env vars were
+// written some other way. StartScheduler logs it and NextRunAt reports the
+// instant it leads to, both from this one function so they cannot disagree.
+// No API field carries the fallback yet; the ERROR log line is the only
+// report of it (agent-os-27xld).
+func effectiveSchedule(bc BackupConfig) (DailySchedule, error) {
+	sched, err := ParseDailySchedule(bc.ScheduleTime, bc.ScheduleDays)
+	if err != nil {
+		return defaultBackupSchedule, err
+	}
+	return sched, nil
+}
+
+// defaultBackupSchedule is DefaultScheduleTime on DefaultScheduleDays, parsed
+// once. Both are constants, so a parse failure is a programming error and
+// stops the process at start, not at the first fallback.
+var defaultBackupSchedule = func() DailySchedule {
+	sched, err := ParseDailySchedule(DefaultScheduleTime, DefaultScheduleDays)
+	if err != nil {
+		panic(fmt.Sprintf("default backup schedule does not parse: %v", err))
+	}
+	return sched
+}()
 
 // recordSchedulerNotStarted writes one 'failed' backup_runs row saying the
 // scheduler was not armed, so the refusal shows in the backup history and not
@@ -451,16 +463,6 @@ func (s *BackupService) recordSchedulerNotStarted(cause error) {
 	}
 }
 
-// startIntervalScheduler starts the ticker path, honouring the historical
-// "interval <= 0 means disabled" rule.
-func (s *BackupService) startIntervalScheduler(bc BackupConfig) {
-	if bc.ScheduleInterval <= 0 {
-		return
-	}
-	s.sched.Start(time.Duration(bc.ScheduleInterval) * time.Minute)
-	s.schedulerActive.Store(true)
-}
-
 // StopScheduler stops the scheduler gracefully.
 func (s *BackupService) StopScheduler() {
 	if s.sched != nil {
@@ -477,128 +479,32 @@ func (s *BackupService) SchedulerRunning() bool {
 }
 
 // NextRunAt returns the timestamp of the next scheduled automatic backup, or
-// nil when the scheduler is not running or is configured not to run.
-//
-// In scheduled mode the answer is exact: the schedule itself knows its next
-// wall-clock instant, so NextAfter(now) is returned directly and the interval
-// is not consulted at all (a scheduled-mode install may legitimately have a
-// zero interval).
-//
-// In interval mode it is the most recent backup run's FinishedAt plus the
-// configured interval, or time.Now plus the interval when no run has finished
-// (nextIntervalRun). The scheduler's first fire after a start waits for the same
-// instant; later ticks count from that fire, so they can drift from this by the
-// length of a backup.
+// nil when the scheduler is not running or scheduled backups are off. The
+// schedule knows its next wall-clock instant, so NextAfter(now) is the answer;
+// it is the same schedule StartScheduler armed (effectiveSchedule).
 func (s *BackupService) NextRunAt() *time.Time {
 	if !s.schedulerActive.Load() {
 		return nil
 	}
 	// Unreadable settings mean there is no next instant to report. Not logged:
 	// this is polled by the status endpoint, and StartScheduler already records
-	// the same fault once, loudly — the same reasoning as the ParseDailySchedule
-	// branch below.
+	// the same fault once, loudly.
 	bc, err := resolveBackupConfig(s.db, s.cfg)
 	if err != nil {
 		return nil
 	}
-
-	if bc.ScheduleMode == ScheduleModeScheduled {
-		sched, err := ParseDailySchedule(bc.ScheduleTime, bc.ScheduleDays)
-		if err != nil {
-			// Misconfigured, so there is no next instant to report. The
-			// StartScheduler fallback logs this loudly; do not log per status
-			// poll.
-			return nil
-		}
-		next, ok := sched.NextAfter(time.Now())
-		if !ok {
-			return nil
-		}
-		return &next
-	}
-
-	if bc.ScheduleInterval <= 0 {
+	if !bc.ScheduleEnabled {
 		return nil
 	}
-	interval := time.Duration(bc.ScheduleInterval) * time.Minute
-
-	// Use the most recent run's finish time as the base, falling back to now.
-	//
-	// Three outcomes share that fallback and must not be confused (agent-os-38ct):
-	// the read FAILED, the stored timestamp is UNPARSEABLE, or there simply is no
-	// finished run yet. Only the third is normal, and it is the one that made the
-	// other two invisible. All three still fall back to time.Now(): NextRunAt is a
-	// read-only estimator for one JSON field, so a fault is reported, not acted on.
-	next, fault, run, err := nextIntervalRun(s.db, interval, time.Now())
-	switch fault {
-	case nextRunAtFaultRead:
-		s.noteNextRunAtFault(nextRunAtFaultRead,
-			"Could not read the last backup run; the next-backup estimate falls back to now",
-			"error", err)
-	case nextRunAtFaultParse:
-		s.noteNextRunAtFault(nextRunAtFaultParse,
-			"The last backup run's finish time is unparseable; the next-backup estimate falls back to now",
-			"run_id", run.ID, "finished_at", *run.FinishedAt, "error", err)
-	default:
-		s.nextRunAtFault.Store(nextRunAtFaultNone)
+	// A parse error means the default schedule is the one running.
+	// StartScheduler logs it once; a status poll must not log per call.
+	//geterrors:ignore the default schedule is in use and is what this reports; StartScheduler already logged why
+	sched, _ := effectiveSchedule(bc) //nolint:errcheck // see the two comment lines above: the error is reported once, by StartScheduler
+	next, ok := sched.NextAfter(time.Now())
+	if !ok {
+		return nil
 	}
 	return &next
-}
-
-// nextIntervalRun is the interval-mode next-run instant: the newest backup run's
-// finish time plus interval, or now plus interval when there is no usable finish
-// time. NextRunAt reports it and the scheduler's first fire waits for it, so the
-// two cannot disagree (agent-os-dg04). fault names a read or parse failure,
-// with the run and error that caused it, for the caller to report.
-func nextIntervalRun(db *database.DB, interval time.Duration, now time.Time) (next time.Time, fault int32, run *models.BackupRun, err error) {
-	base := now.UTC()
-	runs, err := db.GetBackupRuns(1)
-	switch {
-	case err != nil:
-		fault = nextRunAtFaultRead
-	case len(runs) > 0 && runs[0].FinishedAt != nil:
-		parsed, parseErr := time.Parse(time.RFC3339, *runs[0].FinishedAt)
-		if parseErr != nil {
-			fault, run, err = nextRunAtFaultParse, &runs[0], parseErr
-			break
-		}
-		if !parsed.IsZero() {
-			base = parsed
-		}
-	default:
-		// No run yet, or the newest has not finished. Normal, and silent: this
-		// is the ordinary state of a freshly started scheduler.
-	}
-	return base.Add(interval), fault, run, err
-}
-
-// Fault kinds recorded in BackupService.nextRunAtFault.
-const (
-	nextRunAtFaultNone int32 = iota
-	nextRunAtFaultRead
-	nextRunAtFaultParse
-)
-
-// noteNextRunAtFault logs kind ONCE per episode: the line is emitted only when
-// the observed fault kind CHANGES, and every healthy call resets the state, so
-// the next episode is reported again.
-//
-// The gate is the point. NextRunAt is called once per dashboard status poll
-// (handlers/backup.go:727), and the two comments above at :375 and :387 decline
-// to log there for exactly that reason. An unconditional line here would emit
-// one entry per poll for as long as the fault lasted; this emits one entry per
-// fault, which is the information an operator actually needs. A genuinely
-// FLAPPING fault still logs per flap, which is a real state change and worth
-// seeing.
-//
-// Not tested against a live flapping database -- inferred from the Swap
-// semantics; TestNextRunAt_ReadFaultIsVisibleAndLoggedOnce pins the persistent
-// case at exactly one line across four polls.
-func (s *BackupService) noteNextRunAtFault(kind int32, msg string, args ...any) {
-	if s.nextRunAtFault.Swap(kind) == kind {
-		return
-	}
-	s.logger.Warn(msg, args...)
 }
 
 // RepoSizeBytes returns the raw-data size of the restic repository in bytes,

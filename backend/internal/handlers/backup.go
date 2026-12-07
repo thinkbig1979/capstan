@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -298,7 +299,7 @@ func (h *BackupHandler) getSettings(c *gin.Context) {
 	// LEGITIMATE for the getter-errors ratchet, and not on the strength of that
 	// degradation alone: the WRITE path is what makes the error unreachable. The
 	// only route a value takes into backup_schedule_days is
-	// validateScheduleFields, which runs this same ParseWeekdays and returns its
+	// validateScheduleTimeDays, which runs this same ParseWeekdays and returns its
 	// error to the caller, so anything stored has already parsed once. An error
 	// here would therefore mean the column was changed underneath the
 	// application rather than that a user sent something bad -- and even then
@@ -306,12 +307,7 @@ func (h *BackupHandler) getSettings(c *gin.Context) {
 	// column itself (services.ParseDailySchedule, called from the backup
 	// service's schedule lookups) instead of trusting this read-back, which
 	// exists only to render the settings form.
-	scheduleDays := []int{}
-	if parsed, err := services.ParseWeekdays(bc.ScheduleDays); err == nil { //geterrors:ignore the comment above says this read-back exists only to render the settings form; the authoritative parse is in the backup service's schedule lookups
-		for _, day := range parsed {
-			scheduleDays = append(scheduleDays, int(day))
-		}
-	}
+	scheduleDays := scheduleDaysForForm(bc.ScheduleDays)
 	tzName, tzOffset := services.ServerTimezone()
 
 	av := h.svc.Available()
@@ -331,8 +327,7 @@ func (h *BackupHandler) getSettings(c *gin.Context) {
 		"keepMonthly":               bc.KeepMonthly,
 		"keepYearly":                bc.KeepYearly,
 		"autoPrune":                 bc.AutoPrune,
-		"scheduleIntervalMinutes":   bc.ScheduleInterval,
-		"scheduleMode":              bc.ScheduleMode,
+		"scheduleEnabled":           bc.ScheduleEnabled,
 		"scheduleTime":              bc.ScheduleTime,
 		"scheduleDays":              scheduleDays,
 		"serverTimezone":            tzName,
@@ -355,30 +350,46 @@ func (h *BackupHandler) getSettings(c *gin.Context) {
 // All pointer fields are optional; nil means "leave unchanged".
 // An empty string value clears the DB override (reverts to env fallback).
 type backupSettingsRequest struct {
-	Repository              *string `json:"repository"`
-	Password                *string `json:"password"`
-	KeepDaily               *int    `json:"keepDaily"`
-	KeepWeekly              *int    `json:"keepWeekly"`
-	KeepMonthly             *int    `json:"keepMonthly"`
-	KeepYearly              *int    `json:"keepYearly"`
-	AutoPrune               *bool   `json:"autoPrune"`
-	ScheduleIntervalMinutes *int    `json:"scheduleIntervalMinutes"`
-	ScheduleMode            *string `json:"scheduleMode"`
-	ScheduleTime            *string `json:"scheduleTime"`
-	ScheduleDays            *[]int  `json:"scheduleDays"`
-	SyncAfterBackup         *bool   `json:"syncAfterBackup"`
-	VerifyWeekly            *bool   `json:"verifyWeekly"`
-	RcloneRemote            *string `json:"rcloneRemote"`
-	RclonePath              *string `json:"rclonePath"`
-	RcloneTransfers         *int    `json:"rcloneTransfers"`
-	Hostname                *string `json:"hostname"`
+	Repository      *string `json:"repository"`
+	Password        *string `json:"password"`
+	KeepDaily       *int    `json:"keepDaily"`
+	KeepWeekly      *int    `json:"keepWeekly"`
+	KeepMonthly     *int    `json:"keepMonthly"`
+	KeepYearly      *int    `json:"keepYearly"`
+	AutoPrune       *bool   `json:"autoPrune"`
+	ScheduleEnabled *bool   `json:"scheduleEnabled"`
+	ScheduleTime    *string `json:"scheduleTime"`
+	ScheduleDays    *[]int  `json:"scheduleDays"`
+	SyncAfterBackup *bool   `json:"syncAfterBackup"`
+	VerifyWeekly    *bool   `json:"verifyWeekly"`
+	RcloneRemote    *string `json:"rcloneRemote"`
+	RclonePath      *string `json:"rclonePath"`
+	RcloneTransfers *int    `json:"rcloneTransfers"`
+	Hostname        *string `json:"hostname"`
+
+	// The retired interval scheduler's fields (agent-os-27xld). Decoded only
+	// so a request that still sends them is refused with 400 rather than
+	// silently ignored: a script setting an interval of 60 would otherwise get
+	// a 200 and no scheduled backups. See refuseRetiredScheduleFields.
+	ScheduleIntervalMinutes *json.RawMessage `json:"scheduleIntervalMinutes"`
+	ScheduleMode            *json.RawMessage `json:"scheduleMode"`
+}
+
+// retiredScheduleFieldsMessage is the 400 a request carrying a retired field
+// gets.
+const retiredScheduleFieldsMessage = "scheduleIntervalMinutes and scheduleMode were removed: scheduled backups run at scheduleTime on scheduleDays, switched on and off with scheduleEnabled"
+
+// sendsRetiredScheduleFields reports whether r sets a field of the retired
+// interval scheduler.
+func (r *backupSettingsRequest) sendsRetiredScheduleFields() bool {
+	return r.ScheduleIntervalMinutes != nil || r.ScheduleMode != nil
 }
 
 // backupFieldsAllowedLocked are the backupSettingsRequest fields a locked
 // session may set: none of them changes where backups go, with what
 // credential, or how long they are kept.
 var backupFieldsAllowedLocked = []string{
-	"scheduleIntervalMinutes", "scheduleMode", "scheduleTime", "scheduleDays",
+	"scheduleEnabled", "scheduleTime", "scheduleDays",
 	"syncAfterBackup", "verifyWeekly", "rcloneTransfers", "hostname",
 }
 
@@ -406,32 +417,39 @@ func (r *backupSettingsRequest) lockedRefusal() (action, reason string) {
 	return "change how long backups are kept", lockedBackupRetentionReason
 }
 
-// validateScheduleFields validates the three schedule fields that are present
-// in the request and returns the weekday list in its stored comma-separated
-// form. Absent (nil) fields are not validated: nil means "leave unchanged".
-//
-// Validation goes through the services helpers so the handler and the
-// scheduler can never disagree about what is acceptable. Their errors are
-// plain values with operator-readable messages; any non-nil error is a 400.
-func validateScheduleFields(req *backupSettingsRequest) (scheduleDaysCSV string, err error) {
-	if req.ScheduleMode != nil {
-		switch *req.ScheduleMode {
-		case services.ScheduleModeInterval, services.ScheduleModeScheduled:
-		default:
-			return "", fmt.Errorf("invalid scheduleMode %q: expected %q or %q",
-				*req.ScheduleMode, services.ScheduleModeInterval, services.ScheduleModeScheduled)
+// scheduleDaysForForm renders a stored weekday list as the JSON array the
+// settings forms iterate: always an array, never null, and empty when the
+// stored value does not parse. The comment at its call in getSettings says why
+// that degradation is safe; it holds for the cleanup policy too, whose only
+// write path is the same validateScheduleTimeDays.
+func scheduleDaysForForm(csv string) []int {
+	days := []int{}
+	if parsed, err := services.ParseWeekdays(csv); err == nil { //geterrors:ignore this read-back exists only to render the settings form; the authoritative parse is the scheduler's own (services.ParseDailySchedule), which logs and falls back
+		for _, day := range parsed {
+			days = append(days, int(day))
 		}
 	}
+	return days
+}
 
-	if req.ScheduleTime != nil {
-		if _, _, err := services.ParseScheduleTime(*req.ScheduleTime); err != nil {
+// validateScheduleTimeDays validates a schedule's time and days where present
+// and returns the days in their stored comma-separated form. Absent (nil)
+// fields are not validated: nil means "leave unchanged". Backup settings and
+// the Docker cleanup policy both call it (agent-os-27xld).
+//
+// Validation goes through the services helpers so the handlers and the
+// schedulers can never disagree about what is acceptable. Their errors are
+// plain values with operator-readable messages; any non-nil error is a 400.
+func validateScheduleTimeDays(timeOfDay *string, days *[]int) (daysCSV string, err error) {
+	if timeOfDay != nil {
+		if _, _, err := services.ParseScheduleTime(*timeOfDay); err != nil {
 			return "", err
 		}
 	}
 
-	if req.ScheduleDays != nil {
-		parts := make([]string, 0, len(*req.ScheduleDays))
-		for _, day := range *req.ScheduleDays {
+	if days != nil {
+		parts := make([]string, 0, len(*days))
+		for _, day := range *days {
 			parts = append(parts, strconv.Itoa(day))
 		}
 		// ParseWeekdays owns the range check, the empty-list rejection and the
@@ -440,10 +458,10 @@ func validateScheduleFields(req *backupSettingsRequest) (scheduleDaysCSV string,
 		if err != nil {
 			return "", err
 		}
-		scheduleDaysCSV = services.FormatWeekdays(weekdays)
+		daysCSV = services.FormatWeekdays(weekdays)
 	}
 
-	return scheduleDaysCSV, nil
+	return daysCSV, nil
 }
 
 func (h *BackupHandler) updateSettings(c *gin.Context) {
@@ -453,6 +471,14 @@ func (h *BackupHandler) updateSettings(c *gin.Context) {
 			http.StatusBadRequest,
 			models.ErrValidation,
 			"Invalid request body",
+		))
+		return
+	}
+	if req.sendsRetiredScheduleFields() {
+		c.JSON(http.StatusBadRequest, models.NewAppError(
+			http.StatusBadRequest,
+			models.ErrValidation,
+			retiredScheduleFieldsMessage,
 		))
 		return
 	}
@@ -467,15 +493,14 @@ func (h *BackupHandler) updateSettings(c *gin.Context) {
 		return
 	}
 
-	// scheduleChanged covers EVERY field the scheduler reads, not just the
-	// interval: changing only the mode, time or days would otherwise leave the
-	// running scheduler on its old configuration until the next process
-	// restart.
+	// scheduleChanged covers EVERY field the scheduler reads: changing only the
+	// switch, time or days would otherwise leave the running scheduler on its
+	// old configuration until the next process restart.
 	scheduleChanged := false
 
 	// Validate all schedule fields before writing any of them, so a bad value
 	// cannot leave a half-applied schedule behind.
-	scheduleDaysCSV, err := validateScheduleFields(&req)
+	scheduleDaysCSV, err := validateScheduleTimeDays(req.ScheduleTime, req.ScheduleDays)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, models.NewAppError(
 			http.StatusBadRequest,
@@ -570,13 +595,9 @@ func (h *BackupHandler) updateSettings(c *gin.Context) {
 	if req.AutoPrune != nil {
 		values = append(values, database.SettingValue{Key: "backup_auto_prune", Value: strconv.FormatBool(*req.AutoPrune)})
 	}
-	if req.ScheduleIntervalMinutes != nil {
+	if req.ScheduleEnabled != nil {
 		scheduleChanged = true
-		values = append(values, database.SettingValue{Key: "backup_schedule_interval", Value: strconv.Itoa(*req.ScheduleIntervalMinutes)})
-	}
-	if req.ScheduleMode != nil {
-		scheduleChanged = true
-		values = append(values, database.SettingValue{Key: "backup_schedule_mode", Value: *req.ScheduleMode})
+		values = append(values, database.SettingValue{Key: "backup_schedule_enabled", Value: strconv.FormatBool(*req.ScheduleEnabled)})
 	}
 	if req.ScheduleTime != nil {
 		scheduleChanged = true
@@ -621,9 +642,7 @@ func (h *BackupHandler) updateSettings(c *gin.Context) {
 		h.schedulerMu.Lock()
 		h.svc.StopScheduler()
 		// Unconditionally re-ask the service to start. StartScheduler resolves
-		// the effective mode and interval itself and declines when the config
-		// says so; a second interval check here would wrongly refuse to restart
-		// a scheduled-mode install whose interval is (legitimately) zero.
+		// the switch itself and declines when scheduled backups are off.
 		h.svc.StartScheduler()
 		h.schedulerMu.Unlock()
 	}

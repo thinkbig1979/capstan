@@ -17,8 +17,8 @@ import (
 
 func startSchedulerOn(t *testing.T, db *database.DB) (*BackupService, *fakeScheduler) {
 	t.Helper()
-	if err := db.SetSetting("backup_schedule_interval", "60"); err != nil {
-		t.Fatalf("seed backup_schedule_interval: %v", err)
+	if err := db.SetSetting("backup_schedule_enabled", "true"); err != nil {
+		t.Fatalf("seed backup_schedule_enabled: %v", err)
 	}
 	svc, _, _, _, sched := dbFaultSvc(t, db, &config.Config{DataDir: t.TempDir()})
 	svc.StartScheduler()

@@ -49,21 +49,22 @@ func TestUpdateSettings_ConcurrentSchedulerSavesAreOneTransitionEach_z91e30(t *t
 	sched := &z91e30RecordingScheduler{}
 	svc.SetScheduler(sched)
 
-	save := func(minutes int) {
+	save := func(at string) {
 		req := jsonReq(t, http.MethodPut, "/api/settings/backup", map[string]interface{}{
-			"scheduleIntervalMinutes": minutes,
+			"scheduleEnabled": true,
+			"scheduleTime":    at,
 		})
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, req)
 		assert.Equal(t, http.StatusOK, w.Code)
 	}
 
-	save(30)
+	save("00:30")
 	require.Equal(t, []string{"stop", "start"}, sched.events, "control: one save is stop then start")
 
 	sched.events = nil
 	var wg sync.WaitGroup
-	for _, m := range []int{45, 60} {
+	for _, m := range []string{"00:45", "01:00"} {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
