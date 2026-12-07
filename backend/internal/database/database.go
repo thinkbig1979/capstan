@@ -388,13 +388,14 @@ func seedFileFromTemplate(dataDir string) error {
 	if err != nil {
 		return fmt.Errorf("create the file template at %s: %w", dbPath, err)
 	}
-	_, werr := f.Write(buf)
-	if cerr := f.Close(); werr == nil {
-		werr = cerr
-	}
-	if werr != nil {
+	if _, err := f.Write(buf); err != nil {
+		_ = f.Close()
 		_ = os.Remove(dbPath)
-		return fmt.Errorf("write the file template to %s: %w", dbPath, werr)
+		return fmt.Errorf("write the file template to %s: %w", dbPath, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(dbPath)
+		return fmt.Errorf("close the file template at %s: %w", dbPath, err)
 	}
 	return nil
 }
