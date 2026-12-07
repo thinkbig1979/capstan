@@ -197,6 +197,7 @@ func TestEhieRunAutoUpdatesDisabledRecordsNothing(t *testing.T) {
 // --- runCycle (found by the class sweep) ----------------------------------
 
 func TestEhieRunCycleUnreadableApplySettingsRecordsError(t *testing.T) {
+	t.Parallel()
 	db, dataDir, s := ehieScheduler(t)
 	ehieSeed(t, db, "auto_update_enabled", "true")
 	rltuNullSetting(t, dataDir, "update_apply_mode")

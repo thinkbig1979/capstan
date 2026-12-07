@@ -93,6 +93,7 @@ func coverageRedactBuwq(s string, needles []string) string {
 // shows between placeholders is shown, in order, by the old one too. And it
 // equals the naive per-byte union.
 func TestRedactComposeOutput_buwq_SupersetOfSequentialPass(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(0xb0a)) //nolint:gosec // G404: a fixed seed keeps the corpus reproducible; nothing here is a secret
 	// No '*': see the "***gh" pin below.
 	const alphabet = "abcd "

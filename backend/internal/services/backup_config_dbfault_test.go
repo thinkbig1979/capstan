@@ -396,6 +396,7 @@ func dbFaultCases() []dbFaultCase {
 // arm: a configured restic_repository exists on disk but cannot be read. Every
 // consumer must refuse rather than fall through to <DataDir>/restic-repo.
 func TestBackupWritePaths_RefuseWhenRepositorySettingUnreadable(t *testing.T) {
+	t.Parallel()
 	for _, tc := range dbFaultCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			db := closedDBWithSettings(t, map[string]string{
@@ -437,6 +438,7 @@ func TestBackupWritePaths_RefuseWhenRepositorySettingUnreadable(t *testing.T) {
 // value instead — a different secret against a repository the operator does
 // believe is theirs.
 func TestBackupWritePaths_RefuseWhenResticPasswordCannotBeDecrypted(t *testing.T) {
+	t.Parallel()
 	for _, tc := range dbFaultCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			db := rotatedKeyDB(t, dbFaultConfiguredRepo)
@@ -474,6 +476,7 @@ func TestBackupWritePaths_RefuseWhenResticPasswordCannotBeDecrypted(t *testing.T
 // derived key material to disk for no operator benefit". The same reasoning
 // applies here, so the ERROR line must not carry the decrypt error's text.
 func TestResolveBackupConfig_PasswordRefusalDoesNotStringifyDecryptError(t *testing.T) {
+	t.Parallel()
 	db := rotatedKeyDB(t, dbFaultConfiguredRepo)
 
 	// The exact error text GetSetting returns for this row, captured from the

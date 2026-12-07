@@ -118,6 +118,7 @@ func zt0hReadCache(t *testing.T, db *database.DB) map[string]zt0hRow {
 }
 
 func TestUpdateScan_CacheCarriesStackLookupAndComposeLocation(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		failLookup bool

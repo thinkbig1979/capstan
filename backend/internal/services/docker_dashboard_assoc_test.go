@@ -69,6 +69,7 @@ func TestResolveDashboardStackAssociation_UnreadableTableIsFlagged(t *testing.T)
 // NOT share a LookupFailed. Written as a comparison rather than two literals so
 // it cannot be satisfied by a constant.
 func TestResolveDashboardStackAssociation_EmptyStackIDArmsDisagree(t *testing.T) {
+	t.Parallel()
 	absent, _ := resolveDashboardStackAssociation(g482HealthyDB(t), g482ProjectUnknown)  //nolint:errcheck // agent-os-g482: this test compares the two ARMS' values; the error channel is deliberately not the subject here.
 	unreadable, _ := resolveDashboardStackAssociation(g482ClosedDB(t), g482ProjectKnown) //nolint:errcheck // agent-os-g482: this test compares the two ARMS' values; the error channel is deliberately not the subject here.
 

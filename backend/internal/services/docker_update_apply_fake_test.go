@@ -172,6 +172,7 @@ func bx43ComposeLabels() map[string]string {
 //     that the refusal arm's zero apply calls is a real result rather than a
 //     path that never got that far.
 func TestUpdateApplyPathsRefuseOnUnreadableStacksTable(t *testing.T) {
+	t.Parallel()
 	t.Run("UpdateContainer/refuses", func(t *testing.T) {
 		svc, fake := bx43Service(bx43ComposeLabels())
 		db := g482ClosedDB(t)

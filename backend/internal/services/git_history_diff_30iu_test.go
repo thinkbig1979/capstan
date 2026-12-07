@@ -78,6 +78,7 @@ func TestMaskPatch30iu_NoSafePlaceholderFailsClosed(t *testing.T) {
 // ordinary diff to fail closed. With a placeholder chosen by its edges alone,
 // 9% (2048-bit) to 41% (4096-bit) of such diffs showed only file names.
 func TestMaskPatch30iu_PEMSecretRarelyFailsClosed(t *testing.T) {
+	t.Parallel()
 	// Base64 lines from sha256 of a counter: repeatable, and spread like a
 	// real key's.
 	n := 0

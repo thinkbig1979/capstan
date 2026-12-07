@@ -17,6 +17,7 @@ import (
 // The fault is a trigger on a second connection that aborts every insert into
 // cached_updates; the checker returns one result so the insert happens.
 func TestPerformScan_CacheWriteFailureLeavesScanStale(t *testing.T) {
+	t.Parallel()
 	const seedRun = "2000-01-01T00:00:00Z"
 
 	setup := func(t *testing.T) (*SchedulerService, string, func(string) string) {

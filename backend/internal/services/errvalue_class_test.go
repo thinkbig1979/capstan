@@ -102,6 +102,7 @@ func koy9ClosedDB(t *testing.T) *database.DB {
 // Without this, the fix is tested against an assumption about the database
 // layer rather than against the database layer.
 func TestKoy9PremiseFaultIsNotErrNoRows(t *testing.T) {
+	t.Parallel()
 	healthy, _ := koy9HealthyDB(t)
 	if _, err := healthy.GetSetting("koy9-key-that-was-never-seeded"); !errors.Is(err, errdefs.ErrNotFound) {
 		t.Fatalf("healthy db, absent key: want errdefs.ErrNotFound, got %v", err)
@@ -195,6 +196,7 @@ func TestRunAutoUpdatesStaysSilentWhenTheRowIsAbsent(t *testing.T) {
 // and the policies read fails, so that line is a direct read-out of whether the
 // gate let execution through.
 func TestRunAutoUpdatesGateStillOpensAndCloses(t *testing.T) {
+	t.Parallel()
 	const pastTheGate = "Failed to get auto-update policies"
 
 	for _, tc := range []struct {

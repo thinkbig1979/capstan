@@ -154,6 +154,7 @@ func mustExec6w3x(t *testing.T, raw *sql.DB, stmt string) {
 // for: a container set aside by an update, a failed read of the policies, a
 // failed re-key write. The fault clears before the first retry.
 func TestBootRekeyRetriesWhatARunLeft_6w3x_ygyv(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name         string
 		fault, clear func(t *testing.T, docker *ygyvDocker, raw *sql.DB)

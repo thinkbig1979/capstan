@@ -45,6 +45,7 @@ func sequentialScrub0mwy(s string, secrets []string, masked string) string {
 // adds (its key names) is not text of the line, so a placeholder run of the
 // new output is compared with that form taken out of both.
 func TestScrubRclone_0mwy_SupersetOfSequentialScrub(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(0x0a3)) //nolint:gosec // G404: a fixed seed keeps the corpus reproducible; nothing here is a secret
 	// Two letters, so values overlap each other and the text often.
 	const alphabet = "ab"

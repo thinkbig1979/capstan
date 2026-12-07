@@ -167,6 +167,7 @@ func TestDockerCleanupDisabledDoesNothing(t *testing.T) {
 // fault and the pass is skipped either way — which is the behaviour required. The
 // min-age-only variant is NOT separately covered.
 func TestDockerCleanupUnreadablePolicySkipsAndLogs(t *testing.T) {
+	t.Parallel()
 	db, hide, restore := hiddenSettingsDB(t)
 	require.NoError(t, db.SetSetting(SettingDockerCleanupEnabled, "true"),
 		"seed the opt-in this test is about: the fault must not look like a deliberate opt-out")
@@ -643,6 +644,7 @@ var cleanupCategoryKeys = []string{
 // stored rows are honoured, and a fault on any ONE of the seven new keys
 // refuses rather than resolving that key to its default.
 func TestResolveDockerCleanupPolicyCategories(t *testing.T) {
+	t.Parallel()
 	t.Run("absent rows give the defaults", func(t *testing.T) {
 		p, err := ResolveDockerCleanupPolicy(fn7x3MemoryDB(t))
 		require.NoError(t, err)
