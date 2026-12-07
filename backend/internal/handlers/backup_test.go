@@ -43,17 +43,18 @@ import (
 //
 // Deliberately a literal rather than a reference to the database package's own
 // count: a test that derives the expected value from the thing it is checking
-// cannot fail. Adding migration 25 is meant to fail this test and make someone
+// cannot fail. Adding a migration is meant to fail this test and make someone
 // look at the template — that friction is the feature. It did exactly that for
 // migration 15 (agent-os-lmbn), migration 16 (agent-os-j1jw), migration 17
 // (agent-os-fn7x), migration 18 (agent-os-zt0h), migration 19
 // (agent-os-4i7r), migration 20 (agent-os-n4ca.7), migration 21
 // (agent-os-z91e.32), migration 22 (agent-os-z91e.46), migration 23
-// (agent-os-6exk), migration 24 (agent-os-8hdg) and migration 25
-// (agent-os-k81p.1): the template is rebuilt
+// (agent-os-6exk), migration 24 (agent-os-8hdg), migration 25
+// (agent-os-k81p.1), migration 26 (agent-os-95dk, agent-os-fmeu) and
+// migration 27 (agent-os-27xld): the template is rebuilt
 // from the database package's own migration list, so it picked each up
 // automatically and only this literal needed moving.
-const wantSchemaMigrations = 26
+const wantSchemaMigrations = 27
 
 // backupSchemaTemplate returns the bytes of a fully migrated, empty Capstan
 // database, built exactly once per test binary.
