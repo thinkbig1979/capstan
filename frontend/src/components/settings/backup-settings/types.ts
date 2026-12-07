@@ -1,9 +1,9 @@
 export type Source = 'env' | 'db' | 'default'
 
 /**
- * The six numeric fields below are null while their input is empty. Empty is
- * not 0 (0 disables the schedule / keeps no snapshots): useBackupForm blocks
- * Save until they are filled (agent-os-z91e.15).
+ * The numeric fields below are null while their input is empty. Empty is not
+ * 0 (0 keeps no snapshots): useBackupForm blocks Save until they are filled
+ * (agent-os-z91e.15).
  */
 export interface Draft {
   repository: string
@@ -12,9 +12,8 @@ export interface Draft {
   keepMonthly: number | null
   keepYearly: number | null
   autoPrune: boolean
-  scheduleIntervalMinutes: number | null
-  /** Whether backups run on a fixed interval or at a time of day. */
-  scheduleMode: 'interval' | 'scheduled'
+  /** Whether scheduled backups run, at scheduleTime on scheduleDays. */
+  scheduleEnabled: boolean
   /** "HH:MM" in server local time. */
   scheduleTime: string
   /** Go weekday ints, 0 = Sunday, ascending. */

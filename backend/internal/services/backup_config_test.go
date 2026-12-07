@@ -68,8 +68,8 @@ func TestResolveBackupConfig_Defaults(t *testing.T) {
 	if !bc.AutoPrune {
 		t.Error("AutoPrune should default to true")
 	}
-	if bc.ScheduleInterval != 0 {
-		t.Errorf("ScheduleInterval = %d; want 0", bc.ScheduleInterval)
+	if bc.ScheduleEnabled {
+		t.Error("ScheduleEnabled should default to false")
 	}
 	if bc.SyncAfter {
 		t.Error("SyncAfter should default to false")
@@ -123,8 +123,8 @@ func TestResolveBackupConfig_EnvFallback(t *testing.T) {
 	if bc.AutoPrune {
 		t.Error("AutoPrune should be false from env")
 	}
-	if bc.ScheduleInterval != 60 {
-		t.Errorf("ScheduleInterval = %d; want 60", bc.ScheduleInterval)
+	if !bc.ScheduleEnabled {
+		t.Error("ScheduleEnabled should be true from the retired BACKUP_SCHEDULE_INTERVAL=60")
 	}
 	if !bc.SyncAfter {
 		t.Error("SyncAfter should be true from env")

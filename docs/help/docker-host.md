@@ -78,8 +78,8 @@ and unused networks. Tick the rows you want gone, then press **Remove selected**
 ## Automatic cleanup
 
 The **Automatic cleanup** panel at the bottom of the overview removes unused Docker data on a
-schedule. It is off until you turn it on. By default it runs every 24 h and removes
-dangling images and build cache older than 168 h. The panel reads its sentence from
+schedule. It is off until you turn it on. By default it runs at 04:00 every day and
+removes dangling images and build cache older than 168 h. The panel reads its sentence from
 the saved schedule, so it always names what will actually be removed and what never is.
 
 **Common tasks**
@@ -89,7 +89,8 @@ the saved schedule, so it always names what will actually be removed and what ne
   dangling images, unused tagged images, build cache, stopped containers outside any
   stack, unattached volumes and unused networks. Dangling images and build cache are
   on by default; the rest are off.
-- **Change timing:** in **Edit schedule**, set how often it runs and the age floor.
+- **Change timing:** in **Edit schedule**, set the time of day, the days it runs on and
+  the age floor. Times are the server's clock, as named under the fields.
 - **Set the dashboard warning:** in **Edit schedule**, set how many GB must be
   freeable before the dashboard warns you. 0 turns the warning off.
 - **See what the next run would remove:** use **Preview next run**. It removes nothing.
@@ -112,6 +113,8 @@ the saved schedule, so it always names what will actually be removed and what ne
   the history, and tries again next time.
 - **A stack whose compose file cannot be read** blocks removal of tagged images,
   containers, volumes and networks until Capstan can read it.
+- **Upgrading from "every N h":** cleanup now runs once on each chosen day. An install
+  that ran every N hours runs at 04:00 every day, and stays on or off as it was.
 
 ### Age floor
 

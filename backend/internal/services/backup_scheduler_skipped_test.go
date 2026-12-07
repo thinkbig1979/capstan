@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -108,11 +107,11 @@ func TestBackupScheduler_StartedRunGetsNoExtraRow(t *testing.T) {
 	assert.Empty(t, runs, "the scheduler must not write a row for a run RunBackup already recorded")
 }
 
-// TestBackupScheduler_SkippedTickThroughTheTicker drives the real interval
-// scheduler: every tick the engine refuses leaves one skipped row, and a tick
-// that lands while the previous cycle is still running leaves none (Edwin's
-// decision on agent-os-4i7r: that case would spam the history).
-func TestBackupScheduler_SkippedTickThroughTheTicker(t *testing.T) {
+// TestBackupScheduler_SkippedTickThroughTheTimer drives the real timer: every
+// fire the engine refuses leaves one skipped row, and a fire that lands while
+// the previous cycle is still running leaves none (Edwin's decision on
+// agent-os-4i7r: that case would spam the history).
+func TestBackupScheduler_SkippedTickThroughTheTimer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		runner := &fakeBackupRunner{
 			runFn: func(context.Context, []string, bool, string, chan<- StreamLine) (*models.BackupRun, error) {
@@ -120,9 +119,7 @@ func TestBackupScheduler_SkippedTickThroughTheTicker(t *testing.T) {
 			},
 		}
 		svc := newTestBackupScheduler(t, runner)
-		const interval = 20 * time.Millisecond
-		svc.Start(interval)
-		time.Sleep(interval*2 + interval/2) // ticks at 20ms and 40ms
+		sleepPastFires(t, svc, everyDayBackup(0, 1), 1) // two fires, a day apart
 		svc.Stop()
 
 		runs, err := svc.db.GetBackupRuns(10)
@@ -146,9 +143,9 @@ func TestBackupScheduler_OverlappingTickWritesNoRow(t *testing.T) {
 			},
 		}
 		svc := newTestBackupScheduler(t, runner)
-		const interval = 20 * time.Millisecond
-		svc.Start(interval)
-		time.Sleep(interval*3 + interval/2) // tick 1 starts a cycle, ticks 2 and 3 are skipped
+		// Fire 1 starts a cycle that ignores its context, so it outlives the
+		// cycle timeout; fires 2 and 3, a day apart each, are skipped.
+		sleepPastFires(t, svc, everyDayBackup(0, 1), 2)
 		assert.Equal(t, int32(1), runner.callCount.Load(), "overlapping ticks must not call RunBackup")
 		close(release)
 		synctest.Wait()

@@ -988,6 +988,68 @@ WHERE status = 'success'
   AND instr('; ' || error_message || '; ', '; snapshot saved, but restic could not read some files and named none; ') > 0;
 `,
 	},
+	{
+		Version: 27,
+		Name:    "backup_schedule_enabled",
+		SQL:     backupScheduleEnabledSQL(),
+	},
+}
+
+// backupScheduleEnabledSQL is migration 27 (agent-os-27xld): scheduled backups
+// run only at a set time on chosen days, and gain an on/off switch,
+// backup_schedule_enabled. The old interval mode is gone.
+//
+// It reads only the stored rows, so it writes the switch only where they alone
+// decide what the old code did:
+//
+//	R1 mode 'scheduled'                       -> on; time and days kept
+//	R2 mode not 'scheduled', interval > 0     -> on, at 02:00 every day
+//	R3 mode stored and not 'scheduled',
+//	   interval <= 0                          -> off
+//
+// Everything else writes nothing. That includes "no rows", and an interval of
+// 0 with no stored mode, where BACKUP_SCHEDULE_MODE could still have chosen
+// scheduled mode. For those, services.resolveScheduleEnabled resolves the old
+// keys exactly as the old code did, DB over env over default, so they keep
+// what they had. The old rows are left in place for that fallback, and so a
+// downgraded binary still finds them.
+//
+// The interval patterns are narrower than strconv.Atoi, which the old code
+// used: a value they do not match (such as "+5") falls through to that same
+// fallback rather than being guessed at here. The length cap keeps a value
+// Atoi would reject as out of range out of R2.
+//
+// Time and days are written before the switch, and only while no switch row
+// exists, so a re-run cannot move an operator's chosen time.
+func backupScheduleEnabledSQL() string {
+	const (
+		interval = `(SELECT value FROM settings WHERE key = 'backup_schedule_interval')`
+		mode     = `COALESCE((SELECT value FROM settings WHERE key = 'backup_schedule_mode'), '')`
+		noSwitch = `NOT EXISTS (SELECT 1 FROM settings WHERE key = 'backup_schedule_enabled')`
+	)
+	r1 := mode + ` = 'scheduled'`
+	r2 := mode + ` <> 'scheduled'` +
+		` AND ` + interval + ` GLOB '[0-9]*'` +
+		` AND ` + interval + ` NOT GLOB '*[^0-9]*'` +
+		` AND length(` + interval + `) <= 9` +
+		` AND CAST(` + interval + ` AS INTEGER) > 0`
+	r3 := mode + ` NOT IN ('', 'scheduled')` +
+		` AND (` + interval + ` GLOB '[0-9]*' OR ` + interval + ` GLOB '-[0-9]*')` +
+		` AND substr(` + interval + `, 2) NOT GLOB '*[^0-9]*'` +
+		` AND length(` + interval + `) <= 9` +
+		` AND CAST(` + interval + ` AS INTEGER) <= 0`
+
+	upsertForR2 := func(key, value string) string {
+		return `INSERT INTO settings (key, value) SELECT '` + key + `', '` + value + `'` +
+			` WHERE ` + noSwitch + ` AND ` + r2 +
+			` ON CONFLICT(key) DO UPDATE SET value = excluded.value;` + "\n"
+	}
+	return upsertForR2("backup_schedule_time", "02:00") +
+		upsertForR2("backup_schedule_days", "0,1,2,3,4,5,6") +
+		`INSERT INTO settings (key, value)` +
+		` SELECT 'backup_schedule_enabled', CASE WHEN (` + r1 + `) OR (` + r2 + `) THEN 'true' ELSE 'false' END` +
+		` WHERE (` + r1 + `) OR (` + r2 + `) OR (` + r3 + `)` +
+		` ON CONFLICT(key) DO NOTHING;` + "\n"
 }
 
 // ReencryptSecrets rewrites every stored secret that is not yet in the v2

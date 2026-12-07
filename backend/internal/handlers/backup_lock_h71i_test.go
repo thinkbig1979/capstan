@@ -100,7 +100,7 @@ func TestBackupSettings_LockedRefusesDestinationAndRetention_h71i(t *testing.T) 
 func TestBackupSettings_LockedAllowsScheduleUnlockedSavesAll_h71i(t *testing.T) {
 	h, db := newBackupHandlerH71i(t)
 	w := httptest.NewRecorder()
-	lockedBackupRouterH71i(h).ServeHTTP(w, jsonReq(t, http.MethodPut, "/api/settings/backup", map[string]any{"scheduleIntervalMinutes": 0, "hostname": "box"}))
+	lockedBackupRouterH71i(h).ServeHTTP(w, jsonReq(t, http.MethodPut, "/api/settings/backup", map[string]any{"scheduleEnabled": false, "hostname": "box"}))
 	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
 
 	w = httptest.NewRecorder()

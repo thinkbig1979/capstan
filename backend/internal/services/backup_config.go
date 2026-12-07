@@ -14,11 +14,11 @@ import (
 )
 
 const (
-	// ScheduleModeInterval fires every ScheduleInterval minutes, anchored to
-	// process start. This is the historical behaviour and the default.
-	ScheduleModeInterval = "interval"
-	// ScheduleModeScheduled fires at a fixed wall-clock time on chosen days.
-	ScheduleModeScheduled = "scheduled"
+	// legacyScheduleModeScheduled is the retired backup_schedule_mode value
+	// for a set-time schedule. Interval mode is gone (agent-os-27xld); the
+	// stored mode is read only by resolveScheduleEnabled, to keep an
+	// upgraded install on or off as it was.
+	legacyScheduleModeScheduled = "scheduled"
 
 	// DefaultScheduleTime is the fire time used when none is configured.
 	DefaultScheduleTime = "02:00"
@@ -58,23 +58,18 @@ type BackupConfig struct {
 	// AutoPrune controls whether `--prune` is appended to the forget command.
 	AutoPrune bool
 
-	// ScheduleInterval is the backup scheduler tick in minutes. 0 = disabled.
-	// Only consulted in "interval" mode; see ScheduleMode.
-	ScheduleInterval int
+	// ScheduleEnabled turns scheduled backups on. They run at ScheduleTime on
+	// ScheduleDays; there is no other schedule (agent-os-27xld). See
+	// resolveScheduleEnabled for how an install that predates the switch is
+	// resolved.
+	ScheduleEnabled bool
 
-	// ScheduleMode selects how the backup scheduler decides when to fire:
-	// ScheduleModeInterval (a plain ticker anchored to process start) or
-	// ScheduleModeScheduled (a fixed wall-clock time on chosen weekdays).
-	// Any unrecognised stored value is treated as interval mode, which is the
-	// behaviour every existing install already has.
-	ScheduleMode string
-
-	// ScheduleTime is the wall-clock fire time in "HH:MM" 24-hour form, used
-	// only in scheduled mode. Default "02:00".
+	// ScheduleTime is the wall-clock fire time in "HH:MM" 24-hour form.
+	// Default "02:00".
 	ScheduleTime string
 
 	// ScheduleDays is the comma-separated Go weekday list (0=Sunday) the
-	// schedule fires on, used only in scheduled mode. Default: every day.
+	// schedule fires on. Default: every day.
 	ScheduleDays string
 
 	// SyncAfter causes an rclone sync to run after each local backup.
@@ -238,18 +233,15 @@ func resolveBackupConfig(db *database.DB, cfg *config.Config) (BackupConfig, err
 		return BackupConfig{}, err
 	}
 
-	// --- backup_schedule_interval (default 0 = disabled) ---
-	if bc.ScheduleInterval, err = resolveIntSetting(db, "backup_schedule_interval", cfg.BackupScheduleInterval, 0); err != nil {
-		return BackupConfig{}, err
-	}
-
-	// --- backup_schedule_mode / _time / _days ---
+	// --- backup_schedule_enabled / _time / _days ---
 	//
-	// Deliberately NOT seeded by any migration: resolveStringSetting (like
-	// resolveIntSetting) returns a non-empty DB value BEFORE consulting the env
-	// fallback, so seeding a row would make the matching BACKUP_SCHEDULE_* env
-	// var permanently dead on every install.
-	if bc.ScheduleMode, err = resolveStringSetting(db, "backup_schedule_mode", cfg.BackupScheduleMode, ScheduleModeInterval); err != nil {
+	// Time and days are deliberately NOT seeded by any migration:
+	// resolveStringSetting (like resolveIntSetting) returns a non-empty DB value
+	// BEFORE consulting the env fallback, so seeding a row would make the
+	// matching BACKUP_SCHEDULE_* env var permanently dead on every install.
+	// Migration 27 writes them for one case only: a stored interval above 0,
+	// which it turns into 02:00 every day (Edwin's decision, agent-os-27xld).
+	if bc.ScheduleEnabled, err = resolveScheduleEnabled(db, cfg); err != nil {
 		return BackupConfig{}, err
 	}
 	if bc.ScheduleTime, err = resolveStringSetting(db, "backup_schedule_time", cfg.BackupScheduleTime, DefaultScheduleTime); err != nil {
@@ -417,6 +409,42 @@ func resolveIntSetting(db *database.DB, key, envVal string, defaultVal int) (int
 		}
 	}
 	return defaultVal, nil
+}
+
+// resolveScheduleEnabled resolves whether scheduled backups are on: the
+// backup_schedule_enabled row, then BACKUP_SCHEDULE_ENABLED, then the retired
+// interval scheduler's keys resolved EXACTLY as the old code resolved them,
+// each one DB over env over default: on when the mode was "scheduled" or the
+// interval was above 0.
+//
+// The last arm is what makes an upgrade keep its state without any row
+// written for it. Migration 27 writes the switch only where the stored rows
+// alone decide; everywhere else a mix of rows and env vars decided, and only
+// this resolution sees both. A saved interval of 0 beside a
+// BACKUP_SCHEDULE_INTERVAL above 0 stayed off, because the row won; a saved
+// interval of 0 beside BACKUP_SCHEDULE_MODE=scheduled was on. Both still are
+// (agent-os-27xld).
+func resolveScheduleEnabled(db *database.DB, cfg *config.Config) (bool, error) {
+	stored, err := readSetting(db, "backup_schedule_enabled")
+	if err != nil {
+		return false, err
+	}
+	if stored != "" {
+		return strings.EqualFold(stored, "true"), nil
+	}
+	if cfg.BackupScheduleEnabled != "" {
+		return strings.EqualFold(cfg.BackupScheduleEnabled, "true"), nil
+	}
+
+	mode, err := resolveStringSetting(db, "backup_schedule_mode", cfg.BackupScheduleMode, "")
+	if err != nil {
+		return false, err
+	}
+	interval, err := resolveIntSetting(db, "backup_schedule_interval", cfg.BackupScheduleInterval, 0)
+	if err != nil {
+		return false, err
+	}
+	return mode == legacyScheduleModeScheduled || interval > 0, nil
 }
 
 // resolveStringSetting reads a DB setting, falls back to envVal, then to

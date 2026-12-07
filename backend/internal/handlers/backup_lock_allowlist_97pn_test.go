@@ -15,7 +15,7 @@ import (
 // list, so a new destination field fails closed instead of slipping through.
 func TestBackupSettings_LockedAllowListCoversEveryField_97pn(t *testing.T) {
 	allowedLocked := map[string]bool{
-		"scheduleIntervalMinutes": true, "scheduleMode": true, "scheduleTime": true, "scheduleDays": true,
+		"scheduleEnabled": true, "scheduleTime": true, "scheduleDays": true,
 		"syncAfterBackup": true, "verifyWeekly": true, "rcloneTransfers": true, "hostname": true,
 	}
 	typ := reflect.TypeOf(backupSettingsRequest{})

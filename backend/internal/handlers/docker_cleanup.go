@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -52,36 +53,50 @@ const (
 	cleanupInProgressMessage = "A Docker cleanup is already running. Wait for it to finish, then check the history."
 )
 
+// cleanupIntervalRetiredMessage is the 400 a request still sending intervalHours
+// gets: an old script that set it would otherwise get a 200 and its interval
+// ignored.
+const cleanupIntervalRetiredMessage = "intervalHours was removed: automatic cleanup runs at time on days"
+
 // cleanupPolicyResponse is the wire shape of GET/PUT /resources/cleanup/policy.
 //
-// MinAllowedAgeHours and MinAllowedIntervalHours are the SERVER floors, sent so
-// the UI can show what will be rejected instead of discovering it on submit.
+// MinAllowedAgeHours is the SERVER floor, sent so the UI can show what will be
+// rejected instead of discovering it on submit.
 // Precedent: GetLogRetention returns minRetentionDays alongside the configured
 // value (settings.go:442) for exactly this reason.
 //
-// NextRunAt is omitted unless cleanup is enabled AND a ticker is armed: an
+// Time and Days are when automatic cleanup runs, in the server's zone, which
+// ServerTimezone and ServerTimeOffset name as the backup settings do
+// (agent-os-27xld).
+//
+// NextRunAt is omitted unless cleanup is enabled AND a timer is armed: an
 // enabled policy on a Docker-less host has no scheduler, and a time computed
-// for a ticker that is not running would promise a run that never comes.
+// for a timer that is not running would promise a run that never comes.
 type cleanupPolicyResponse struct {
-	Enabled                 bool                             `json:"enabled"`
-	MinAgeHours             int                              `json:"minAgeHours"`
-	IntervalHours           int                              `json:"intervalHours"`
-	Categories              services.DockerCleanupCategories `json:"categories"`
-	AlertThresholdBytes     int64                            `json:"alertThresholdBytes"`
-	NextRunAt               string                           `json:"nextRunAt,omitempty"`
-	MinAllowedAgeHours      int                              `json:"minAllowedAgeHours"`
-	MinAllowedIntervalHours int                              `json:"minAllowedIntervalHours"`
+	Enabled             bool                             `json:"enabled"`
+	MinAgeHours         int                              `json:"minAgeHours"`
+	Time                string                           `json:"time"`
+	Days                []int                            `json:"days"`
+	ServerTimezone      string                           `json:"serverTimezone"`
+	ServerTimeOffset    string                           `json:"serverTimeOffset"`
+	Categories          services.DockerCleanupCategories `json:"categories"`
+	AlertThresholdBytes int64                            `json:"alertThresholdBytes"`
+	NextRunAt           string                           `json:"nextRunAt,omitempty"`
+	MinAllowedAgeHours  int                              `json:"minAllowedAgeHours"`
 }
 
 func (h *ResourcesHandler) newCleanupPolicyResponse(p services.DockerCleanupPolicy) cleanupPolicyResponse {
+	tzName, tzOffset := services.ServerTimezone()
 	resp := cleanupPolicyResponse{
-		Enabled:                 p.Enabled,
-		MinAgeHours:             p.MinAgeHours,
-		IntervalHours:           p.IntervalHours,
-		Categories:              p.Categories,
-		AlertThresholdBytes:     p.AlertThresholdBytes,
-		MinAllowedAgeHours:      services.MinCleanupAgeHours,
-		MinAllowedIntervalHours: services.MinCleanupIntervalHours,
+		Enabled:             p.Enabled,
+		MinAgeHours:         p.MinAgeHours,
+		Time:                p.Time,
+		Days:                scheduleDaysForForm(p.Days),
+		ServerTimezone:      tzName,
+		ServerTimeOffset:    tzOffset,
+		Categories:          p.Categories,
+		AlertThresholdBytes: p.AlertThresholdBytes,
+		MinAllowedAgeHours:  services.MinCleanupAgeHours,
 	}
 	if p.Enabled && h.cleanupArmer != nil {
 		if next := h.cleanupArmer.NextRunAt(); !next.IsZero() {
@@ -185,18 +200,26 @@ func (h *ResourcesHandler) updateCleanupPolicy(c *gin.Context) {
 	var req struct {
 		Enabled             *bool                     `json:"enabled"`
 		MinAgeHours         *int                      `json:"minAgeHours"`
-		IntervalHours       *int                      `json:"intervalHours"`
+		Time                *string                   `json:"time"`
+		Days                *[]int                    `json:"days"`
 		Categories          *cleanupCategoriesRequest `json:"categories"`
 		AlertThresholdBytes *int64                    `json:"alertThresholdBytes"`
+		// Retired with the interval schedule (agent-os-27xld). Decoded only so
+		// a request that still sends it is refused rather than ignored.
+		IntervalHours *json.RawMessage `json:"intervalHours"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		handleError(c, models.NewAppError(http.StatusBadRequest, models.ErrValidation, "Invalid request body"))
 		return
 	}
-	if req.Enabled == nil && req.MinAgeHours == nil && req.IntervalHours == nil &&
+	if req.IntervalHours != nil {
+		handleError(c, models.NewAppError(http.StatusBadRequest, models.ErrValidation, cleanupIntervalRetiredMessage))
+		return
+	}
+	if req.Enabled == nil && req.MinAgeHours == nil && req.Time == nil && req.Days == nil &&
 		req.Categories == nil && req.AlertThresholdBytes == nil {
 		handleError(c, models.NewAppError(http.StatusBadRequest, models.ErrValidation,
-			"Provide at least one of enabled, minAgeHours, intervalHours, categories or alertThresholdBytes"))
+			"Provide at least one of enabled, minAgeHours, time, days, categories or alertThresholdBytes"))
 		return
 	}
 
@@ -209,9 +232,9 @@ func (h *ResourcesHandler) updateCleanupPolicy(c *gin.Context) {
 	if req.MinAgeHours != nil && !validCleanupMinAge(c, *req.MinAgeHours) {
 		return
 	}
-	if req.IntervalHours != nil && *req.IntervalHours < services.MinCleanupIntervalHours {
-		handleError(c, models.NewAppError(http.StatusBadRequest, models.ErrValidation,
-			"intervalHours must be at least "+strconv.Itoa(services.MinCleanupIntervalHours)))
+	daysCSV, err := validateScheduleTimeDays(req.Time, req.Days)
+	if err != nil {
+		handleError(c, models.NewAppError(http.StatusBadRequest, models.ErrValidation, err.Error()))
 		return
 	}
 	if req.AlertThresholdBytes != nil &&
@@ -222,7 +245,7 @@ func (h *ResourcesHandler) updateCleanupPolicy(c *gin.Context) {
 	}
 
 	// Capture the pre-write policy so the re-arm below fires only on a change that
-	// actually moves the ticker. handlers/settings.go:749-754 is the precedent: it
+	// actually moves the timer. handlers/settings.go is the precedent: it
 	// restarts the scan scheduler only when the interval really changed.
 	//
 	// A read fault here is NOT folded silently into the re-arm decision. It is
@@ -260,7 +283,7 @@ func (h *ResourcesHandler) updateCleanupPolicy(c *gin.Context) {
 	}
 
 	if beforeErr != nil {
-		slog.Error("Could not read the previous Docker cleanup policy; re-arming the cleanup tick unconditionally, which discards any interval already counting down",
+		slog.Error("Could not read the previous Docker cleanup policy; re-arming the cleanup timer unconditionally",
 			"error", beforeErr)
 	}
 
@@ -274,9 +297,13 @@ func (h *ResourcesHandler) updateCleanupPolicy(c *gin.Context) {
 		values = append(values, database.SettingValue{Key: services.SettingDockerCleanupMinAgeHours, Value: strconv.Itoa(*req.MinAgeHours)})
 		applied["minAgeHours"] = *req.MinAgeHours
 	}
-	if req.IntervalHours != nil {
-		values = append(values, database.SettingValue{Key: services.SettingDockerCleanupIntervalHours, Value: strconv.Itoa(*req.IntervalHours)})
-		applied["intervalHours"] = *req.IntervalHours
+	if req.Time != nil {
+		values = append(values, database.SettingValue{Key: services.SettingDockerCleanupTime, Value: *req.Time})
+		applied["time"] = *req.Time
+	}
+	if req.Days != nil {
+		values = append(values, database.SettingValue{Key: services.SettingDockerCleanupDays, Value: daysCSV})
+		applied["days"] = daysCSV
 	}
 	if req.Categories != nil {
 		values = append(values, req.Categories.settingValues()...)
@@ -295,18 +322,16 @@ func (h *ResourcesHandler) updateCleanupPolicy(c *gin.Context) {
 
 	logActionFromContext(h.actionLog, c, nil, services.ActionUpdateSettings, applied)
 
-	// Re-arm the tick from what was just stored, so opting in takes effect now
+	// Re-arm the timer from what was just stored, so opting in takes effect now
 	// rather than at the next process restart -- but ONLY on a change that moves
-	// the ticker. StartFromPolicy calls Stop first and is therefore not
-	// idempotent: re-arming on every PUT would discard a mid-flight interval, so
-	// a request touching only minAgeHours must not postpone a cleanup that was
-	// already counting down. Nil on a Docker-less host, where there is nothing to
-	// arm.
+	// the timer: a request touching only minAgeHours has nothing to re-arm.
+	// Nil on a Docker-less host, where there is nothing to arm.
 	if h.cleanupArmer != nil {
-		tickerMoved := beforeErr != nil ||
+		timerMoved := beforeErr != nil ||
 			(req.Enabled != nil && *req.Enabled != before.Enabled) ||
-			(req.IntervalHours != nil && *req.IntervalHours != before.IntervalHours)
-		if tickerMoved {
+			(req.Time != nil && *req.Time != before.Time) ||
+			(req.Days != nil && daysCSV != before.Days)
+		if timerMoved {
 			h.cleanupArmer.StartFromPolicy()
 		}
 	}

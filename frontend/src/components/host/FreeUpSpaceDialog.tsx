@@ -15,7 +15,7 @@ import { LoadFailedNotice } from '@/components/LoadFailedNotice'
 import { useDockerCleanupPolicy } from '@/hooks/useResources'
 import { useAddAutoCleanupCategories, useFreeSpace, useHostCandidates } from '@/hooks/useHostSpace'
 import { presentError } from '@/lib/error-handler'
-import { formatBytes } from '@/lib/format'
+import { formatBytes, formatSchedule } from '@/lib/format'
 import type { DockerCleanupCategories, DockerCleanupPolicy } from '@/types'
 import type { HostCandidateItem, HostCandidates, HostFreeSpaceRequest } from '@/types/generated-services'
 import { AUTO_CLEANUP_HREF, autoCleanupLinkState } from './host-views'
@@ -144,7 +144,7 @@ interface AutoPlan {
 function planAuto(ticked: RowId[], policy: DockerCleanupPolicy): AutoPlan {
   const wanted = CATEGORY_ORDER.filter((k) => ticked.some((r) => ROW_TO_CATEGORIES[r].includes(k)))
   const stored = policy.categories
-  const timing = `older than ${policy.minAgeHours} h, every ${policy.intervalHours} h.`
+  const timing = `older than ${policy.minAgeHours} h, ${formatSchedule(policy.time, policy.days)}.`
   const volumesNew = wanted.includes('volumes') && (!policy.enabled || !stored.volumes)
   if (policy.enabled) {
     const added = wanted.filter((k) => !stored[k])
@@ -335,8 +335,8 @@ export function FreeUpSpaceDialog({ open, onOpenChange }: FreeUpSpaceDialogProps
             className="space-y-3 rounded-md border border-destructive/50 p-3 text-sm"
           >
             <p>
-              Automatic cleanup will remove unattached volumes, every {policy.data.intervalHours} h, once they are
-              older than {policy.data.minAgeHours} h. {AUTO_VOLUME_WARNING}
+              Automatic cleanup will remove unattached volumes, {formatSchedule(policy.data.time, policy.data.days)},
+              once they are older than {policy.data.minAgeHours} h. {AUTO_VOLUME_WARNING}
             </p>
             <div className="flex justify-end gap-2">
               {/* Going back cancels the whole submit: no removal and no policy change. */}

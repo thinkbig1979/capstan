@@ -150,7 +150,12 @@ password is checked.
   remote must not start with '-'"** and nothing in the request is saved
   (agent-os-tyl6; rclone parsed such a value as a flag). `verifyWeekly`
   (boolean, default `true` when never saved) turns the weekly repository check
-  on or off; see `POST /api/v1/backups/verify` below
+  on or off; see `POST /api/v1/backups/verify` below. Scheduled backups are
+  `scheduleEnabled` (boolean), `scheduleTime` (`"HH:MM"`, server time) and
+  `scheduleDays` (Go weekday numbers, `0` is Sunday; never null), with
+  `serverTimezone` and `serverTimeOffset` naming the server's zone. A PUT that
+  still sends the retired `scheduleIntervalMinutes` or `scheduleMode` answers
+  **400 `VALIDATION_ERROR`** and saves nothing
 
 ## Directories
 
@@ -609,10 +614,14 @@ Direct Docker resource management, independent of any stack.
   `buildCache`, `containers`, `volumes`, `networks`); with no stored value,
   dangling images and build cache are on and the rest off.
   `alertThresholdBytes` is the dashboard alert threshold (default 5 GiB, 0 =
-  off). `nextRunAt` (RFC3339) is the next scheduled run, present only while
-  cleanup is enabled and scheduled
+  off). `time` (`"HH:MM"`, default `"04:00"`) and `days` (Go weekday numbers,
+  `0` is Sunday; default every day, never null) are when it runs, in the zone
+  `serverTimezone` and `serverTimeOffset` name. `nextRunAt` (RFC3339) is the
+  next scheduled run, present only while cleanup is enabled and scheduled
 - `PUT /api/v1/resources/cleanup/policy` — enable or disable scheduled cleanup
-  and set its interval, minimum image age, categories and alert threshold.
+  and set its time, days, minimum image age, categories and alert threshold.
+  `time` and `days` are validated like the backup schedule's. The retired
+  `intervalHours` answers 400 `VALIDATION_ERROR` and saves nothing.
   Every field is optional; `categories` may be partial, and a switch it leaves
   out keeps its stored value. A minimum age below the server floor is
   rejected, not clamped: a prune is irreversible, so an operator who asked for

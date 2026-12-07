@@ -96,3 +96,27 @@ export function formatRelativeTime(dateString: string | null | undefined, fallba
     return dateString
   }
 }
+
+/**
+ * The week Monday first, as people read it, with Go weekday ints as values
+ * (0 = Sunday), as the API sends them. The two orders do not line up, and that
+ * is deliberate: the wire contract is Go's, the reading order is not.
+ */
+export const WEEKDAYS: readonly { value: number; label: string; short: string }[] = [
+  { value: 1, label: 'Monday', short: 'Mon' },
+  { value: 2, label: 'Tuesday', short: 'Tue' },
+  { value: 3, label: 'Wednesday', short: 'Wed' },
+  { value: 4, label: 'Thursday', short: 'Thu' },
+  { value: 5, label: 'Friday', short: 'Fri' },
+  { value: 6, label: 'Saturday', short: 'Sat' },
+  { value: 0, label: 'Sunday', short: 'Sun' },
+]
+
+/** "at 04:00 every day", or "at 04:00 on Mon, Wed and Fri" (agent-os-27xld). */
+export function formatSchedule(time: string, days: readonly number[]): string {
+  const picked = WEEKDAYS.filter((d) => days.includes(d.value)).map((d) => d.short)
+  if (picked.length === WEEKDAYS.length) return `at ${time} every day`
+  const list =
+    picked.length <= 1 ? picked.join('') : `${picked.slice(0, -1).join(', ')} and ${picked[picked.length - 1]}`
+  return `at ${time} on ${list}`
+}

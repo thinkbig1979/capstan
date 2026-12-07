@@ -49,7 +49,10 @@ function makePolicy(overrides: Partial<DockerCleanupPolicy> = {}): DockerCleanup
   return {
     enabled: false,
     minAgeHours: 168,
-    intervalHours: 24,
+    time: '04:00',
+    days: [0, 1, 2, 3, 4, 5, 6],
+    serverTimezone: 'UTC',
+    serverTimeOffset: '+00:00',
     categories: {
       danglingImages: true,
       unusedImages: false,
@@ -60,7 +63,6 @@ function makePolicy(overrides: Partial<DockerCleanupPolicy> = {}): DockerCleanup
     },
     alertThresholdBytes: 5 * 1024 ** 3,
     minAllowedAgeHours: 1,
-    minAllowedIntervalHours: 1,
     ...overrides,
   }
 }
@@ -265,7 +267,7 @@ describe('FreeUpSpaceDialog "Do this automatically"', () => {
 
     await user.click(removeButton())
     const confirm = screen.getByTestId('free-space-volume-confirm')
-    expect(confirm).toHaveTextContent('unattached volumes, every 24 h')
+    expect(confirm).toHaveTextContent('unattached volumes, at 04:00 every day')
     await user.click(within(confirm).getByRole('button', { name: 'Go back' }))
     expect(screen.queryByTestId('free-space-volume-confirm')).toBeNull()
     expect(freeSpace).not.toHaveBeenCalled()
@@ -292,15 +294,15 @@ describe('FreeUpSpaceDialog "Do this automatically"', () => {
     await user.click(box('buildCache'))
     // Stored on: dangling images, build cache. Ticked: images (both kinds), containers.
     expect(screen.getByTestId('free-space-auto-copy')).toHaveTextContent(
-      'Automatically remove dangling images, unused tagged images, build cache and stopped containers older than 168 h, every 24 h.',
+      'Automatically remove dangling images, unused tagged images, build cache and stopped containers older than 168 h, at 04:00 every day.',
     )
   })
 
   it('names only the added categories when the policy is already on', async () => {
-    getCleanupPolicy.mockResolvedValue(makePolicy({ enabled: true, intervalHours: 12 }))
+    getCleanupPolicy.mockResolvedValue(makePolicy({ enabled: true, time: '05:30', days: [2, 4] }))
     await openDialog()
     expect(await screen.findByTestId('free-space-auto-copy')).toHaveTextContent(
-      'Also remove unused tagged images and stopped containers older than 168 h, every 12 h.',
+      'Also remove unused tagged images and stopped containers older than 168 h, at 05:30 on Tue and Thu.',
     )
   })
 

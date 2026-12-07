@@ -140,10 +140,11 @@ yet.
 | `BACKUP_KEEP_MONTHLY` | `6` | No | Monthly snapshots to retain. |
 | `BACKUP_KEEP_YEARLY` | `0` | No | Yearly snapshots to retain. |
 | `BACKUP_AUTO_PRUNE` | `true` | No | Whether `--prune` is appended to the retention `forget` command. Without it, snapshots still leave the list after every backup, but their disk space is only freed by a manual prune. Only the literal string `true` (case-sensitive) is treated as true. |
-| `BACKUP_SCHEDULE_INTERVAL` | `0` (disabled) | No | Backup scheduler tick, in minutes. `0` disables the scheduler. For a clock-time schedule set in Settings → Backup (e.g. `03:00`), the zone that time is read in comes from [`TZ`](#paths-volumes--container-user), which defaults to `UTC`. |
-| `BACKUP_SCHEDULE_MODE` | `interval` | No | How scheduled backups are timed. `interval` runs every `BACKUP_SCHEDULE_INTERVAL` minutes from process start. `scheduled` runs at `BACKUP_SCHEDULE_TIME` on the weekdays in `BACKUP_SCHEDULE_DAYS`, read against [`TZ`](#paths-volumes--container-user). Any other value falls back to `interval` with a logged error. |
-| `BACKUP_SCHEDULE_TIME` | `02:00` | No | Time of day for `scheduled` mode, as 24-hour zero-padded `HH:MM`. Ignored in `interval` mode. An unparseable value falls back to `interval` mode with a logged error, so backups keep running. |
-| `BACKUP_SCHEDULE_DAYS` | `0,1,2,3,4,5,6` | No | Weekdays for `scheduled` mode, comma-separated, `0` is Sunday through `6` is Saturday. Ignored in `interval` mode. An empty or invalid list falls back to `interval` mode with a logged error. |
+| `BACKUP_SCHEDULE_ENABLED` | `false` | No | Whether scheduled backups run, at `BACKUP_SCHEDULE_TIME` on `BACKUP_SCHEDULE_DAYS`. `true` (any case) turns them on. The switch saved in Settings → Backup wins over it. |
+| `BACKUP_SCHEDULE_TIME` | `02:00` | No | Time of day scheduled backups run, as 24-hour zero-padded `HH:MM`, read against [`TZ`](#paths-volumes--container-user), which defaults to `UTC`. An unparseable value runs them at `02:00` every day instead, with a logged error, so backups keep running. |
+| `BACKUP_SCHEDULE_DAYS` | `0,1,2,3,4,5,6` | No | Weekdays scheduled backups run on, comma-separated, `0` is Sunday through `6` is Saturday. An empty or invalid list runs them at `02:00` every day instead, with a logged error. |
+| `BACKUP_SCHEDULE_INTERVAL` | (none) | No | Retired: backups no longer run every N minutes. Read only when neither the saved switch nor `BACKUP_SCHEDULE_ENABLED` is set: a value above `0` turns scheduled backups on. Logs a warning at startup. |
+| `BACKUP_SCHEDULE_MODE` | (none) | No | Retired, like `BACKUP_SCHEDULE_INTERVAL`: `scheduled` turns scheduled backups on when nothing else says. Logs a warning at startup. |
 | `BACKUP_SYNC_AFTER` | `false` | No | Whether an rclone sync runs automatically after each local backup. Only the literal string `true` is treated as true. |
 | `BACKUP_HOSTNAME` | `capstan` | No | Host name passed as `--host` to restic `backup`. Keep it fixed: restic picks a backup's parent snapshot per host. Retention does not filter by host; it groups each stack's snapshots by path. |
 

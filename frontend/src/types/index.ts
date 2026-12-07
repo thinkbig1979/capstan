@@ -410,7 +410,6 @@ export interface BackupSettings {
   keepMonthly: number
   keepYearly: number
   autoPrune: boolean
-  scheduleIntervalMinutes: number
   syncAfterBackup: boolean
   /** The weekly repository check after a scheduled backup (default on). */
   verifyWeekly: boolean
@@ -447,8 +446,8 @@ export interface BackupSettings {
     | 'locked'
   /** Human-readable cause behind a non-`ok` `repoState`. Empty when there is none. */
   repoStateMessage: string
-  /** Whether backups run on a fixed interval or at a time of day. */
-  scheduleMode: 'interval' | 'scheduled'
+  /** Whether scheduled backups run, at scheduleTime on scheduleDays. */
+  scheduleEnabled: boolean
   /** "HH:MM" in server local time. */
   scheduleTime: string
   /** Go weekday ints, 0 = Sunday. Never null. */
@@ -517,14 +516,19 @@ export interface DockerCleanupCategories {
 export interface DockerCleanupPolicy {
   enabled: boolean
   minAgeHours: number
-  intervalHours: number
+  /** "HH:MM" in server local time: when automatic cleanup runs. */
+  time: string
+  /** Go weekday ints, 0 = Sunday. Never null. */
+  days: number[]
+  /** The server's own zone, reported for display. There is no timezone setting. */
+  serverTimezone: string
+  serverTimeOffset: string
   categories: DockerCleanupCategories
   // Bytes; 0 turns the dashboard alert off (D98-C).
   alertThresholdBytes: number
   // RFC3339. Omitted (never null) unless cleanup is enabled and scheduled.
   nextRunAt?: string
   minAllowedAgeHours: number
-  minAllowedIntervalHours: number
 }
 
 export interface DockerCleanupHistory {

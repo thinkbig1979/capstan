@@ -22,17 +22,17 @@ import (
 // p7hfSettings is the subset of GET /api/settings/backup these tests read.
 // Typed rather than map-decoded so an int field is compared as an int.
 type p7hfSettings struct {
-	KeepDaily               int    `json:"keepDaily"`
-	KeepWeekly              int    `json:"keepWeekly"`
-	KeepMonthly             int    `json:"keepMonthly"`
-	KeepYearly              int    `json:"keepYearly"`
-	AutoPrune               bool   `json:"autoPrune"`
-	ScheduleIntervalMinutes int    `json:"scheduleIntervalMinutes"`
-	SyncAfterBackup         bool   `json:"syncAfterBackup"`
-	RcloneRemote            string `json:"rcloneRemote"`
-	RclonePath              string `json:"rclonePath"`
-	RcloneTransfers         int    `json:"rcloneTransfers"`
-	Hostname                string `json:"hostname"`
+	KeepDaily       int    `json:"keepDaily"`
+	KeepWeekly      int    `json:"keepWeekly"`
+	KeepMonthly     int    `json:"keepMonthly"`
+	KeepYearly      int    `json:"keepYearly"`
+	AutoPrune       bool   `json:"autoPrune"`
+	ScheduleEnabled bool   `json:"scheduleEnabled"`
+	SyncAfterBackup bool   `json:"syncAfterBackup"`
+	RcloneRemote    string `json:"rcloneRemote"`
+	RclonePath      string `json:"rclonePath"`
+	RcloneTransfers int    `json:"rcloneTransfers"`
+	Hostname        string `json:"hostname"`
 }
 
 // p7hfGetSettings builds a handler whose live config is adjusted by setEnv
@@ -71,7 +71,7 @@ func TestBackupGetSettings_ShowsEnvFallbackValues_p7hf(t *testing.T) {
 		c.BackupKeepMonthly = "12"
 		c.BackupKeepYearly = "2"
 		c.BackupAutoPrune = "false"
-		c.BackupScheduleInterval = "90"
+		c.BackupScheduleEnabled = "true"
 		c.BackupSyncAfter = "true"
 		c.RcloneRemote = "envremote"
 		c.RclonePath = "env/path"
@@ -84,7 +84,7 @@ func TestBackupGetSettings_ShowsEnvFallbackValues_p7hf(t *testing.T) {
 	assert.Equal(t, 12, got.KeepMonthly, "keepMonthly from BACKUP_KEEP_MONTHLY")
 	assert.Equal(t, 2, got.KeepYearly, "keepYearly from BACKUP_KEEP_YEARLY")
 	assert.False(t, got.AutoPrune, "autoPrune from BACKUP_AUTO_PRUNE")
-	assert.Equal(t, 90, got.ScheduleIntervalMinutes, "scheduleIntervalMinutes from BACKUP_SCHEDULE_INTERVAL")
+	assert.True(t, got.ScheduleEnabled, "scheduleEnabled from BACKUP_SCHEDULE_ENABLED")
 	assert.True(t, got.SyncAfterBackup, "syncAfterBackup from BACKUP_SYNC_AFTER")
 	assert.Equal(t, "envremote", got.RcloneRemote, "rcloneRemote from RCLONE_REMOTE")
 	assert.Equal(t, "env/path", got.RclonePath, "rclonePath from RCLONE_PATH")

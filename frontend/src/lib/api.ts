@@ -771,7 +771,10 @@ export type StackDeleteResult = ActionResult<{ id?: string; output?: string }>
 export interface DockerCleanupPolicyUpdate {
   enabled?: boolean
   minAgeHours?: number
-  intervalHours?: number
+  /** "HH:MM" */
+  time?: string
+  /** Go weekday ints, 0 = Sunday. */
+  days?: number[]
   // Partial: an absent switch keeps its stored value.
   categories?: Partial<DockerCleanupCategories>
   alertThresholdBytes?: number
@@ -1037,7 +1040,7 @@ export const backupApi = {
     return response.data
   },
 
-  updateSettings: async (data: Partial<Pick<BackupSettings, 'repository' | 'keepDaily' | 'keepWeekly' | 'keepMonthly' | 'keepYearly' | 'autoPrune' | 'scheduleIntervalMinutes' | 'scheduleMode' | 'scheduleTime' | 'scheduleDays' | 'syncAfterBackup' | 'verifyWeekly' | 'rcloneRemote' | 'rclonePath' | 'rcloneTransfers' | 'hostname'>> & { password?: string }) => {
+  updateSettings: async (data: Partial<Pick<BackupSettings, 'repository' | 'keepDaily' | 'keepWeekly' | 'keepMonthly' | 'keepYearly' | 'autoPrune' | 'scheduleEnabled' | 'scheduleTime' | 'scheduleDays' | 'syncAfterBackup' | 'verifyWeekly' | 'rcloneRemote' | 'rclonePath' | 'rcloneTransfers' | 'hostname'>> & { password?: string }) => {
     const response = await apiClient.put<BackupSettings>('/settings/backup', data)
     return response.data
   },
